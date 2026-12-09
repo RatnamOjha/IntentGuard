@@ -1,80 +1,84 @@
-# IntentGuard 90-second demo script
+# IntentGuard refund desk — 90-second demo
 
-## Preparation
+IntentGuard checks an agent's proposed refund against customer intent, the
+agent's limits, evidence requirements, current budget, risk, and emergency
+controls. A separate connector records an allowed result in a **simulated rail**.
+No external refund or payment is made.
 
-Run the local production-like stack and confirm every service is healthy:
+## Start
 
-```powershell
-./scripts/stack.ps1 up
-./scripts/stack.ps1 status
+From the project root, run:
+
+```bash
+./scripts/start-demo.sh
 ```
 
-Open the operator console at `http://localhost:3000`. Keep the policy editor,
-approval queue, and audit trail within one scroll. If Docker is unavailable,
-use `./scripts/start-demo.ps1`; say clearly that this is the in-memory demo.
+Open the local URL printed by the script. The launcher starts the governance
+API, local demo identity provider, protected action connector, and console. It
+uses in-memory state unless a database URL is configured. Select **Reset demo**
+before recording.
 
-## Narration and actions
+## Walkthrough
 
-### 0–15 seconds: the problem
+### 0–15 seconds — state the promise
 
-“An AI agent being authenticated is not enough. IntentGuard checks whether this
-exact financial action matches authenticated customer intent, the agent’s
-permission envelope, live budget, derived risk, and current revocation state.”
+“The agent proposes what to do. IntentGuard decides whether it is allowed. An
+allowed refund still needs a signed, order-bound lease before the separate
+connector records it.”
 
-Show the three-agent fleet and the healthy enforcement chain.
+Point to the case queue, the proposal, and the evidence citations. Evidence and
+customer statements are marked as claims; the demo does not verify them against
+merchant systems.
 
-### 15–35 seconds: allowed execution
+### 15–35 seconds — record a routine refund
 
-Select Atlas and submit a low-value refundable hotel request. Point to the
-identity, intent, permission, budget, and risk stages. Explain that allow creates
-an atomic budget reservation and a short-lived signed execution lease; the
-protected connector verifies it before committing spend.
+Open the **₹380 damaged mug** case and run it through IntentGuard. Show the
+policy decision, the order-bound lease, the simulated connector response, and
+the audit event. Explain that a retry is idempotent and a second request ID for
+the same order is blocked from recording another refund. The response is a
+demo record, not a payment.
 
-### 35–50 seconds: deterministic denial
+### 35–50 seconds — refuse an oversized proposal
 
-Submit a request above the signed intent ceiling or with non-refundable terms.
-Point to the stable finding code and unchanged committed budget.
+Open the **₹4,200 damaged dinner set** case. The tier-one agent's limit is
+₹500, so the policy refuses the proposal before the connector runs. Point to
+the stable finding and unchanged spend.
 
-“The model can propose this action, but it cannot override the policy result.”
+“The model's proposed amount does not change the customer's authorization or
+the agent's limit.”
 
-### 50–65 seconds: human review
+### 50–65 seconds — review a high-risk case
 
-Submit a high-risk request and open the approval queue. Approve it with the
-reviewer identity, highlighting separation of duties and the newly issued
-lease. Mention that rejection creates a final denial and releases authority.
+Open the **₹4,800 goodwill credit** case. It enters human review. Approve it and
+show the fresh lease, demo connector result, and decision record. Rejecting it
+creates no refund execution.
 
-### 65–78 seconds: emergency control
+### 65–78 seconds — stop the fleet
 
-Activate the fleet stop. Explain that it increments the fleet epoch, releases
-outstanding holds, and causes connectors to reject leases issued before the
-stop. Resume the fleet and state that old leases stay invalid.
+Activate **Emergency stop**, then retry an otherwise valid case. The connector
+rejects the stale fleet epoch. Resume the fleet; the old lease remains invalid.
 
-### 78–90 seconds: evidence
+### 78–90 seconds — show the record
 
-Open the audit section and evaluation evidence.
+Open the audit feed and show the policy decision and `connector.refund.succeeded`
+event. The feed records the order reference and simulated provider reference;
+the immutable audit omits the customer's free-text complaint.
 
-“The chain verifies against a separately held checkpoint. The committed
-evaluation runs 44 named correctness, security, and reliability scenarios, 31
-acceptance controls, and 12 LLM-containment cases with zero observed budget
-overspend.”
+## Product boundary
 
-## Offline terminal fallback
+- Refund cases and uploaded evidence in this demo are local prototype data.
+- Cited evidence is not checked against a merchant order system.
+- The refund rail returns deterministic demo references and moves no money.
+- Real payment-provider integration requires provider idempotency and outcome
+  reconciliation before it can be treated as executable payment handling.
 
-```powershell
-.venv/Scripts/python.exe examples/travel_agent.py
-```
+## Recording checklist
 
-This runs valid, review, intent-denied, terms-denied, and provider-failure
-bookings without an API key or external provider. Explain each transition from
-proposal to authorization, approval, connector execution, commit/release, and
-audit.
+1. Show the case, claim, and evidence citations.
+2. Show one allowed demo refund and its connector audit event.
+3. Show the oversized proposal refused before connector execution.
+4. Show a high-risk case waiting for a human.
+5. Show emergency stop invalidating an outstanding lease.
 
-## Capture checklist
-
-1. Fleet overview and enforcement metrics.
-2. Decision trace showing a blocked request and finding.
-3. Approval queue showing a pending review.
-4. Audit trail and integrity status.
-
-Do not show access tokens, `.env` files, local passwords, raw customer prompts,
-or third-party account identifiers in screenshots or recordings.
+Do not show access tokens, `.env` files, local passwords, or raw customer
+prompts.

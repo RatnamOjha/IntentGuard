@@ -13,6 +13,7 @@ from threading import RLock
 from typing import Any, Callable, Protocol
 
 from fastapi import FastAPI, HTTPException, Response
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from .abuse import (
@@ -31,6 +32,8 @@ from .execution_lease import (
     InMemoryLeaseKeyRegistry,
     LeaseVerificationKey,
 )
+from .claims import refund_execution_context_hash
+from .models import CLAIM_REQUIRED_ACTIONS
 from .observability import (
     install_observability,
     observation_fields,
@@ -141,9 +144,227 @@ class BookingResponse:
     idempotent_replay: bool = False
 
 
+@dataclass(frozen=True)
+class RefundCommand:
+    request_id: str
+    reservation_id: str
+    agent_id: str
+    customer_id: str
+    action: str
+    order_reference: str
+    amount: Decimal
+    currency: str
+    lease_token: str
+
+
+@dataclass(frozen=True)
+class RefundResponse:
+    status: str
+    request_id: str
+    order_reference: str
+    provider_reference: str
+    amount: str
+    currency: str
+    message: str
+    idempotent_replay: bool = False
+
+
+@dataclass(frozen=True)
+class RefundProviderResult:
+    reference: str
+    idempotent_replay: bool
+    original_amount: Decimal
+    original_currency: str
+
+
+class RefundProvider(Protocol):
+    def refund(self, command: RefundCommand) -> RefundProviderResult: ...
+
+
+class MockRefundProvider:
+    """Deterministic test rail; it records a demo refund without moving money."""
+
+    def __init__(self) -> None:
+        self.refunds: dict[str, tuple[Decimal, str, str]] = {}
+        self._lock = RLock()
+
+    def refund(self, command: RefundCommand) -> RefundProviderResult:
+        with self._lock:
+            existing = self.refunds.get(command.order_reference)
+            if existing is not None:
+                amount, currency, reference = existing
+                return RefundProviderResult(reference, True, amount, currency)
+            reference = f"demo-refund-{hashlib.sha256(command.request_id.encode()).hexdigest()[:10]}"
+            self.refunds[command.order_reference] = (
+                command.amount,
+                command.currency,
+                reference,
+            )
+            return RefundProviderResult(
+                reference, False, command.amount, command.currency
+            )
+
+
+class ProtectedRefundConnector:
+    """Refund rail that accepts only an intact lease for its bound order."""
+
+    def __init__(
+        self,
+        *,
+        verifier: ExecutionLeaseVerifier,
+        governance: GovernanceGateway,
+        execution_store: ExecutionStore,
+        provider: RefundProvider | None = None,
+    ) -> None:
+        self.verifier = verifier
+        self.governance = governance
+        self.execution_store = execution_store
+        self.provider = provider or MockRefundProvider()
+
+    def execute(self, command: RefundCommand) -> RefundResponse:
+        claims = self.verifier.verify(command.lease_token)
+        if command.action not in CLAIM_REQUIRED_ACTIONS:
+            raise ConnectorConflict("The lease is not for a refund action.")
+        if not command.order_reference:
+            raise ConnectorConflict("A merchant order reference is required.")
+        mismatches = [
+            label
+            for label, expected, actual in (
+                ("request_id", claims.request_id, command.request_id),
+                ("reservation_id", claims.reservation_id, command.reservation_id),
+                ("agent_id", claims.agent_id, command.agent_id),
+                ("action", claims.action, command.action),
+                ("amount", claims.amount, command.amount),
+                ("currency", claims.currency, command.currency),
+                (
+                    "order_reference",
+                    claims.context_hash,
+                    refund_execution_context_hash(command.order_reference),
+                ),
+            )
+            if expected != actual
+        ]
+        if mismatches:
+            raise ConnectorConflict(
+                "The refund differs from its execution lease: " + ", ".join(mismatches)
+            )
+        fleet = self.governance.fleet_state()
+        if fleet.stopped or fleet.fleet_epoch != claims.fleet_epoch:
+            raise ConnectorConflict("The execution lease was invalidated by a fleet stop.")
+
+        fingerprint = hashlib.sha256(
+            json.dumps(
+                {
+                    "request_id": command.request_id,
+                    "order_reference": command.order_reference,
+                    "amount": format(command.amount, "f"),
+                    "currency": command.currency,
+                    "lease_id": claims.lease_id,
+                },
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()
+        claim, cached = self.execution_store.claim(command.request_id, fingerprint)
+        if claim == "conflict":
+            raise ConnectorConflict("The request ID was reused with different refund data.")
+        if claim == "processing":
+            raise ConnectorConflict("The refund request is already being processed.")
+        if claim == "cached":
+            return RefundResponse(**{**cached, "idempotent_replay": True})
+
+        try:
+            provider_result = self.provider.refund(command)
+        except Exception as exc:
+            self.governance.release(command.reservation_id, "refund_provider_failure")
+            raise ProviderFailure("The refund provider failed.") from exc
+
+        if provider_result.idempotent_replay:
+            self.governance.release(command.reservation_id, "refund_already_recorded")
+            exact_replay = (
+                provider_result.original_amount == command.amount
+                and provider_result.original_currency == command.currency
+            )
+            response = RefundResponse(
+                status="duplicate",
+                request_id=command.request_id,
+                order_reference=command.order_reference,
+                provider_reference=provider_result.reference,
+                amount=format(command.amount, "f"),
+                currency=command.currency,
+                message=(
+                    "This order already has the same demo refund; no second record was made."
+                    if exact_replay
+                    else "This order already has a different demo refund; no second record was made."
+                ),
+                idempotent_replay=True,
+            )
+            self.execution_store.complete(command.request_id, asdict(response))
+            return response
+
+        provider_reference = provider_result.reference
+
+        current = self.governance.fleet_state()
+        if current.stopped or current.fleet_epoch != claims.fleet_epoch:
+            response = RefundResponse(
+                status="reconciliation_required",
+                request_id=command.request_id,
+                order_reference=command.order_reference,
+                provider_reference=provider_reference,
+                amount=format(command.amount, "f"),
+                currency=command.currency,
+                message="The provider responded after a fleet stop; reconcile the result.",
+            )
+            self.execution_store.complete(command.request_id, asdict(response))
+            return response
+        try:
+            self.governance.commit_refund(
+                command.reservation_id,
+                claims.lease_id,
+                order_reference=command.order_reference,
+                provider_reference=provider_reference,
+                amount=command.amount,
+                currency=command.currency,
+            )
+        except Exception:
+            response = RefundResponse(
+                status="reconciliation_required",
+                request_id=command.request_id,
+                order_reference=command.order_reference,
+                provider_reference=provider_reference,
+                amount=format(command.amount, "f"),
+                currency=command.currency,
+                message="The provider may have refunded; the reservation could not be committed.",
+            )
+            self.execution_store.complete(command.request_id, asdict(response))
+            return response
+
+        response = RefundResponse(
+            status="refunded",
+            request_id=command.request_id,
+            order_reference=command.order_reference,
+            provider_reference=provider_reference,
+            amount=format(command.amount, "f"),
+            currency=command.currency,
+            message="Demo refund recorded; no external payment was made.",
+        )
+        self.execution_store.complete(command.request_id, asdict(response))
+        return response
+
+
 class GovernanceGateway(Protocol):
     def fleet_state(self) -> FleetState: ...
     def commit(self, reservation_id: str, lease_id: str) -> None: ...
+    def commit_refund(
+        self,
+        reservation_id: str,
+        lease_id: str,
+        *,
+        order_reference: str,
+        provider_reference: str,
+        amount: Decimal,
+        currency: str,
+    ) -> None: ...
     def release(self, reservation_id: str, reason: str) -> None: ...
 
 
@@ -373,9 +594,22 @@ class BookingExecute(BaseModel):
     lease_token: str | None = None
 
 
+class RefundExecute(BaseModel):
+    request_id: str
+    reservation_id: str
+    agent_id: str
+    customer_id: str
+    action: str
+    order_reference: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9._:-]+$")
+    amount: Decimal = Field(gt=0, allow_inf_nan=False)
+    currency: str = Field(min_length=3, max_length=3)
+    lease_token: str | None = None
+
+
 def create_connector_app(
     connector: ProtectedBookingConnector,
     *,
+    refund_connector: ProtectedRefundConnector | None = None,
     abuse_limits: AbuseLimits | None = None,
     rate_limiter: RateLimiter | None = None,
 ) -> FastAPI:
@@ -386,10 +620,24 @@ def create_connector_app(
         if redis_url
         else SlidingWindowRateLimiter()
     )
-    app = FastAPI(title="IntentGuard Protected Booking Connector", version="1.0.0")
+    app = FastAPI(title="IntentGuard Protected Action Connector", version="1.0.0")
     app.add_middleware(
         RequestBodyLimitMiddleware,
         max_bytes=limits.max_request_body_bytes,
+    )
+    configured_origins = os.getenv("INTENTGUARD_CORS_ORIGINS")
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=(
+            [origin.strip() for origin in configured_origins.split(",") if origin.strip()]
+            if configured_origins
+            else [
+                "http://localhost:3000", "http://127.0.0.1:3000",
+                "http://localhost:5173", "http://127.0.0.1:5173",
+            ]
+        ),
+        allow_methods=["GET", "POST"],
+        allow_headers=["Content-Type"],
     )
     metrics = install_observability(
         app, service_name="intentguard-booking-connector"
@@ -476,6 +724,64 @@ def create_connector_app(
             metrics.connector_latency.labels(result).observe(
                 perf_counter() - started_at
             )
+
+    @app.post("/v1/refunds")
+    def execute_refund(payload: RefundExecute, response: Response) -> dict[str, Any]:
+        if refund_connector is None:
+            raise HTTPException(status_code=503, detail="The refund rail is unavailable.")
+        observation_fields(
+            request_id=payload.request_id,
+            reservation_id=payload.reservation_id,
+            agent_id=payload.agent_id,
+            customer_id=payload.customer_id,
+        )
+        try:
+            rate = limiter.consume(
+                scope="connector",
+                key=payload.agent_id,
+                limit=limits.connector_requests,
+                window_seconds=limits.window_seconds,
+            )
+        except RateLimiterUnavailable as exc:
+            metrics.abuse_rejections.labels("connector", "limiter_unavailable").inc()
+            raise HTTPException(
+                status_code=503,
+                detail="The distributed rate limiter is unavailable; the request failed closed.",
+                headers={"Retry-After": "1"},
+            ) from exc
+        response.headers["X-RateLimit-Limit"] = str(limits.connector_requests)
+        response.headers["X-RateLimit-Remaining"] = str(rate.remaining)
+        if not rate.allowed:
+            metrics.abuse_rejections.labels("connector", "rate_limit").inc()
+            raise HTTPException(
+                status_code=429,
+                detail="The connector request rate limit was exceeded.",
+                headers={"Retry-After": str(rate.retry_after_seconds)},
+            )
+        if not payload.lease_token:
+            raise HTTPException(status_code=401, detail="A signed execution lease is required.")
+        started_at = perf_counter()
+        result = "success"
+        try:
+            command = RefundCommand(**payload.model_dump())
+            with operation_span("intentguard.connector.refund", request_id=payload.request_id):
+                return asdict(refund_connector.execute(command))
+        except LeaseVerificationError as exc:
+            result = "lease_rejected"
+            metrics.connector_failures.labels(result).inc()
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        except ProviderFailure as exc:
+            result = "provider_failure"
+            metrics.connector_failures.labels(result).inc()
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        except ConnectorConflict as exc:
+            result = "conflict"
+            metrics.connector_failures.labels(result).inc()
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        finally:
+            observation_fields(connector_result=result)
+            metrics.connector_requests.labels(result).inc()
+            metrics.connector_latency.labels(result).observe(perf_counter() - started_at)
 
     return app
 
@@ -580,6 +886,29 @@ class HttpGovernanceGateway:
         )
         response.raise_for_status()
 
+    def commit_refund(
+        self,
+        reservation_id: str,
+        lease_id: str,
+        *,
+        order_reference: str,
+        provider_reference: str,
+        amount: Decimal,
+        currency: str,
+    ) -> None:
+        response = self._client.post(
+            f"/v1/connectors/reservations/{reservation_id}/refund-commit",
+            json={
+                "lease_id": lease_id,
+                "order_reference": order_reference,
+                "provider_reference": provider_reference,
+                "amount": format(amount, "f"),
+                "currency": currency,
+            },
+            headers=self._headers(),
+        )
+        response.raise_for_status()
+
     def release(self, reservation_id: str, reason: str) -> None:
         response = self._client.post(
             f"/v1/connectors/reservations/{reservation_id}/release",
@@ -606,6 +935,36 @@ class EngineGovernanceGateway:
 
     def commit(self, reservation_id: str, lease_id: str) -> None:
         self.engine.commit_reservation(reservation_id, lease_id=lease_id)
+
+    def commit_refund(
+        self,
+        reservation_id: str,
+        lease_id: str,
+        *,
+        order_reference: str,
+        provider_reference: str,
+        amount: Decimal,
+        currency: str,
+    ) -> None:
+        existing = self.engine.get_reservation(reservation_id)
+        if existing is None:
+            raise KeyError(f"Unknown reservation: {reservation_id}")
+        if existing.amount != amount or existing.currency != currency:
+            raise ConnectorConflict("The refund amount differs from its reservation.")
+        reservation = self.engine.commit_reservation(reservation_id, lease_id=lease_id)
+        self.engine.audit_ledger.append(
+            "connector.refund.succeeded",
+            {
+                "reservation_id": reservation_id,
+                "request_id": reservation.request_id,
+                "agent_id": reservation.agent_id,
+                "order_reference": order_reference,
+                "provider_reference": provider_reference,
+                "amount": amount,
+                "currency": currency,
+                "demo_rail": True,
+            },
+        )
 
     def release(self, reservation_id: str, reason: str) -> None:
         self.engine.release_reservation(reservation_id, reason=reason)
@@ -667,8 +1026,21 @@ def run() -> None:
     import uvicorn
 
     connector = configured_connector()
+    refund_connector = ProtectedRefundConnector(
+        verifier=ExecutionLeaseVerifier(
+            audience=connector.verifier.audience,
+            key_registry=connector.verifier.key_registry,
+        ),
+        governance=connector.governance,
+        execution_store=(
+            PostgresExecutionStore(os.environ["INTENTGUARD_DATABASE_URL"])
+            if os.getenv("INTENTGUARD_DATABASE_URL")
+            else InMemoryExecutionStore()
+        ),
+        provider=MockRefundProvider(),
+    )
     uvicorn.run(
-        create_connector_app(connector),
+        create_connector_app(connector, refund_connector=refund_connector),
         host=os.getenv("INTENTGUARD_CONNECTOR_HOST", "127.0.0.1"),
         port=int(os.getenv("INTENTGUARD_CONNECTOR_PORT", "8100")),
     )

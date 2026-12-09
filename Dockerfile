@@ -1,4 +1,4 @@
-FROM openpolicyagent/opa:1.20.2-static AS opa
+FROM openpolicyagent/opa:1.23.0-static AS opa
 
 FROM python:3.11.16-slim-bookworm AS runtime
 
@@ -10,6 +10,7 @@ ARG SETUPTOOLS_VERSION=84.0.0
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    INTENTGUARD_POLICY_SOURCE=/opt/intentguard/policies/authorization.rego \
     PATH="/opt/intentguard/.venv/bin:${PATH}"
 
 RUN apt-get update \

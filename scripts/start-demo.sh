@@ -4,6 +4,15 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VENV_PYTHON="$PROJECT_DIR/.venv/bin/python"
 FRONTEND_DIR="$PROJECT_DIR/prototype"
+if [[ -n "${INTENTGUARD_API_PORT:-}" ]]; then
+  API_PORT="$INTENTGUARD_API_PORT"
+elif curl --silent --output /dev/null --max-time 1 http://127.0.0.1:8000/health; then
+  API_PORT=8001
+else
+  API_PORT=8000
+fi
+API_URL="http://127.0.0.1:$API_PORT"
+export INTENTGUARD_SHOP_DB_PATH="${INTENTGUARD_SHOP_DB_PATH:-$PROJECT_DIR/.runtime/shop-orders.sqlite3}"
 
 if ! command -v python3 >/dev/null 2>&1; then
   echo "Python 3 is required."
@@ -27,7 +36,7 @@ if [[ ! -x "$VENV_PYTHON" ]]; then
   python3 -m venv "$PROJECT_DIR/.venv"
 fi
 
-if ! "$VENV_PYTHON" -c "import intentguard, fastapi, uvicorn" >/dev/null 2>&1; then
+if ! PYTHONPATH="$PROJECT_DIR/src" "$VENV_PYTHON" -c "import intentguard, fastapi, uvicorn" >/dev/null 2>&1; then
   "$VENV_PYTHON" -m pip install -e "$PROJECT_DIR[api,dev]"
 fi
 
@@ -115,12 +124,14 @@ export INTENTGUARD_CONNECTOR_ACCESS_TOKEN="$(
 export INTENTGUARD_JWT_ISSUER=http://127.0.0.1:9000
 export INTENTGUARD_JWKS_URL=http://127.0.0.1:9000/.well-known/jwks.json
 export INTENTGUARD_JWT_AUDIENCE=intentguard-api
+export INTENTGUARD_API_URL="$API_URL"
+export NEXT_PUBLIC_INTENTGUARD_API_URL="$API_URL"
 
 API_ARGS=(
   -m uvicorn intentguard.api:app
   --app-dir "$PROJECT_DIR/src"
   --host 127.0.0.1
-  --port 8000
+  --port "$API_PORT"
   --reload
   --reload-dir "$PROJECT_DIR/src"
 )
@@ -135,21 +146,34 @@ fi
 API_PID=$!
 
 for _ in {1..50}; do
-  if curl --fail --silent http://127.0.0.1:8000/health >/dev/null; then
+  if curl --fail --silent "$API_URL/health" >/dev/null; then
     break
   fi
   sleep 0.2
 done
-if ! curl --fail --silent http://127.0.0.1:8000/health >/dev/null; then
+if ! curl --fail --silent "$API_URL/health" >/dev/null; then
   echo "The IntentGuard API did not start within 10 seconds."
   exit 1
 fi
-"$VENV_PYTHON" -m intentguard.booking_connector &
+PYTHONPATH="$PROJECT_DIR/src" "$VENV_PYTHON" -m intentguard.booking_connector &
 CONNECTOR_PID=$!
 
-echo "IntentGuard API: http://127.0.0.1:8000"
-echo "Protected booking connector: http://127.0.0.1:8100"
+echo "IntentGuard API: $API_URL"
+echo "Protected action connector: http://127.0.0.1:8100"
 echo "IntentGuard console will use port 3000 or the next available local port."
 
 cd "$FRONTEND_DIR"
-"${PNPM[@]}" run dev
+export PORT="${INTENTGUARD_FRONTEND_PORT:-3000}"
+case "${INTENTGUARD_FRONTEND_MODE:-start}" in
+  dev)
+    "${PNPM[@]}" run dev
+    ;;
+  start)
+    "${PNPM[@]}" run build
+    "${PNPM[@]}" run start -- --port "$PORT"
+    ;;
+  *)
+    echo "INTENTGUARD_FRONTEND_MODE must be 'start' or 'dev'."
+    exit 1
+    ;;
+esac

@@ -48,6 +48,7 @@ class ExecutionLeaseClaims:
     issuer: str
     audience: str
     key_id: str
+    context_hash: str = ""
 
 
 class LeaseKeyRegistry(Protocol):
@@ -200,6 +201,7 @@ def lease_payload(lease: AuthorizationLease) -> dict[str, Any]:
         "issuer": lease.issuer,
         "audience": lease.audience,
         "key_id": lease.key_id,
+        "context_hash": lease.context_hash,
     }
 
 
@@ -274,6 +276,7 @@ class ExecutionLeaseVerifier:
                 issuer=payload["issuer"],
                 audience=payload["audience"],
                 key_id=payload["key_id"],
+                context_hash=payload.get("context_hash", ""),
             )
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
             raise LeaseVerificationError("The execution lease is malformed.") from exc

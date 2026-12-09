@@ -20,6 +20,13 @@ export type VerdictData = {
   leaseId: string | null;
   /** What policy will honour for the claim. Present only when one was sent. */
   remedy: ApiRemedy | null;
+  execution: {
+    status: "refunded" | "duplicate" | "reconciliation_required";
+    provider_reference: string;
+    order_reference: string;
+    amount: string;
+    currency: string;
+  } | null;
 };
 
 const REMEDY_LABEL: Record<ApiRemedy["kind"], string> = {
@@ -37,8 +44,8 @@ const HEADING: Record<VerdictOutcome, string> = {
 };
 
 const SUBHEAD: Record<VerdictOutcome, string> = {
-  Allowed: "A single-use execution lease was issued and the budget committed.",
-  Blocked: "The request never reached the payment system.",
+  Allowed: "Authorized. In the chat preview, no refund is executed.",
+  Blocked: "The protected connector did not record a refund.",
   Review: "It is waiting in the approval queue. No lease was issued.",
 };
 
@@ -54,10 +61,9 @@ export function Verdict({
   if (!data) {
     return (
       <div className={styles.empty}>
-        <p className={styles.emptyTitle}>The decision appears here.</p>
+        <p className={styles.emptyTitle}>The policy result will appear here.</p>
         <p className={styles.emptyBody}>
-          Pick a request on the left and run it. If IntentGuard refuses, you will
-          see the exact rule that fired and the number that broke it.
+          Run the check to see the rule and limit behind the decision.
         </p>
       </div>
     );
@@ -89,7 +95,15 @@ export function Verdict({
         </span>
       </header>
 
-      <p className={styles.subhead}>{SUBHEAD[data.outcome]}</p>
+      <p className={styles.subhead}>
+        {data.execution
+          ? data.execution.status === "refunded"
+            ? `Demo refund recorded for ${data.execution.order_reference}; no external payment was made.`
+            : data.execution.status === "duplicate"
+              ? `This order already has a demo refund; no second record was made.`
+              : `The demo rail responded for ${data.execution.order_reference}, but the result needs reconciliation. Do not retry.`
+          : SUBHEAD[data.outcome]}
+      </p>
 
       {reading && !headlineRepeatsRule ? (
         <p className={styles.headline}>{reading.headline}</p>
@@ -175,7 +189,15 @@ export function Verdict({
           Budget left <Money amount={data.remainingBudget} size="sm" tone="faint" />
         </span>
         {data.leaseId ? (
-          <span className={styles.lease}>Lease {data.leaseId.slice(0, 16)}…</span>
+          <span className={styles.lease}>
+            {data.execution?.status === "refunded"
+              ? `Demo ref ${data.execution.provider_reference}`
+              : data.execution?.status === "reconciliation_required"
+                ? `Reconcile ${data.execution.provider_reference}`
+                : data.execution
+                  ? `Existing ref ${data.execution.provider_reference}`
+                  : `Lease ${data.leaseId.slice(0, 16)}…`}
+          </span>
         ) : (
           <span className={styles.lease}>No lease issued</span>
         )}

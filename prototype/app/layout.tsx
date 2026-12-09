@@ -13,9 +13,9 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "IntentGuard | Financial Agent Governance",
+  title: "IntentGuard | Governed Shopping",
   description:
-    "A real-time governance control plane for safe, bounded and auditable financial agents.",
+    "Shop with a catalogue-grounded assistant. IntentGuard checks every purchase against your approval, policy, budget and a simulated payment rail.",
   keywords: [
     "financial agents",
     "AI governance",
@@ -24,17 +24,17 @@ export const metadata: Metadata = {
     "hackathon",
   ],
   openGraph: {
-    title: "IntentGuard | Financial Agent Governance",
+    title: "IntentGuard | Governed Shopping",
     description:
-      "Every agent action bounded before execution—with permissions, budgets, revocation and verifiable audit evidence.",
+      "A catalogue-grounded shopping assistant with customer-approved, policy-governed checkout.",
     images: ["/og.png"],
     type: "website",
   },
   twitter: {
     card: "summary_large_image",
-    title: "IntentGuard | Financial Agent Governance",
+    title: "IntentGuard | Governed Shopping",
     description:
-      "A real-time control plane for safe, bounded and auditable financial agents.",
+      "Shop with an assistant while IntentGuard keeps purchase permission in your hands.",
     images: ["/og.png"],
   },
 };

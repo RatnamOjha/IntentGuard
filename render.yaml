@@ -1,0 +1,46 @@
+services:
+  - type: web
+    name: intentguard-demo-api
+    runtime: docker
+    plan: free
+    region: singapore
+    branch: deploy/render-public-demo
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health/ready
+    autoDeploy: true
+    envVars:
+      - key: INTENTGUARD_PUBLIC_DEMO
+        value: "1"
+      - key: INTENTGUARD_POLICY_ENGINE
+        value: opa
+      - key: INTENTGUARD_POLICY_SOURCE
+        value: /opt/intentguard/policies/authorization.rego
+      - key: INTENTGUARD_JWT_ISSUER
+        value: https://intentguard-demo.onrender.com
+      - key: INTENTGUARD_JWT_AUDIENCE
+        value: intentguard-api
+      - key: INTENTGUARD_JWKS_URL
+        value: https://intentguard-demo.onrender.com/api/public-demo/jwks
+      - key: INTENTGUARD_CORS_ORIGINS
+        value: https://intentguard-demo.onrender.com
+      - key: INTENTGUARD_MAX_REQUEST_BODY_BYTES
+        value: "8388608"
+  - type: web
+    name: intentguard-demo
+    runtime: docker
+    plan: free
+    region: singapore
+    branch: deploy/render-public-demo
+    dockerfilePath: ./prototype/Dockerfile
+    dockerContext: ./prototype
+    autoDeploy: true
+    envVars:
+      - key: NEXT_PUBLIC_PUBLIC_DEMO
+        value: "true"
+      - key: NEXT_PUBLIC_DEMO_ORIGIN
+        value: https://intentguard-demo.onrender.com
+      - key: NEXT_PUBLIC_DEMO_ISSUER
+        value: https://intentguard-demo.onrender.com
+      - key: NEXT_PUBLIC_DEMO_API_URL
+        value: https://intentguard-demo-api.onrender.com

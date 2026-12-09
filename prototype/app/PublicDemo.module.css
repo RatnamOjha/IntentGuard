@@ -1,0 +1,50 @@
+.startPage {
+  min-height: 100dvh;
+  padding: 28px clamp(20px, 5vw, 72px);
+  background: var(--paper);
+}
+.brand { display: flex; align-items: center; gap: 10px; color: var(--ink); }
+.brand strong { display: block; font-size: 1rem; }
+.brand small { display: block; margin-top: 3px; color: var(--ink-faint); font-size: .72rem; }
+.mark { width: 27px; height: 27px; display: grid; grid-template: repeat(2, 10px) / repeat(2, 10px); gap: 2px; transform: rotate(45deg); }
+.mark i { border-radius: 3px; background: #e4a333; }
+.mark i:nth-child(2) { background: #3f9b91; }
+.mark i:nth-child(3) { background: #54499b; }
+.mark i:nth-child(4) { background: #d27761; }
+.startCard {
+  box-sizing: border-box;
+  width: min(100%, 540px);
+  margin: clamp(70px, 14vh, 150px) auto 60px;
+  padding: clamp(26px, 5vw, 48px);
+  border: 1px solid var(--line);
+  background: var(--card);
+  box-shadow: 0 18px 55px rgb(47 38 25 / .06);
+}
+.eyebrow { margin: 0 0 12px; color: var(--ink-faint); font-size: .7rem; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; }
+.startCard h1, .helpIntro h1 { margin: 0; color: var(--ink); font-family: var(--display); font-size: clamp(2.5rem, 7vw, 4.3rem); font-weight: 450; letter-spacing: -.055em; line-height: 1.02; }
+.lede { max-width: 55ch; margin: 20px 0; color: var(--ink-soft); line-height: 1.7; }
+.startCard ul { display: grid; gap: 11px; margin: 24px 0; padding-left: 20px; color: var(--ink-soft); font-size: .88rem; line-height: 1.55; }
+.startButton { width: 100%; display: flex; justify-content: space-between; padding: 15px 17px; border: 0; background: var(--ink); color: white; cursor: pointer; font: inherit; font-size: .9rem; }
+.startButton:disabled { opacity: .55; cursor: wait; }
+.finePrint { margin: 12px 0 0; color: var(--ink-faint); font-size: .72rem; line-height: 1.5; }
+.error { color: #b83b31; font-size: .85rem; }
+.app { min-height: 100dvh; background: var(--paper); }
+.header { position: sticky; top: 0; z-index: 10; display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 12px clamp(16px, 3vw, 42px); border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--paper) 94%, transparent); backdrop-filter: blur(12px); }
+.nav { display: flex; align-items: center; gap: clamp(8px, 2vw, 28px); }
+.nav button { padding: 13px 2px 11px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--ink-soft); cursor: pointer; font: inherit; font-size: .82rem; }
+.nav button[aria-current="page"] { border-color: #3024ad; color: var(--ink); }
+.demoBadge { padding: 7px 10px; border: 1px solid var(--line); border-radius: 999px; color: var(--ink-faint); font-size: .68rem; white-space: nowrap; }
+.dot { display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: #368769; }
+.help { width: min(100% - 32px, 900px); margin: 0 auto; padding: clamp(35px, 7vh, 74px) 0 42px; }
+.helpIntro { max-width: 660px; margin: 0 auto; text-align: center; }
+.helpIntro h1 { font-size: clamp(2.2rem, 5vw, 3.1rem); }
+.helpIntro > p:last-child { max-width: 60ch; margin: 14px auto 0; color: var(--ink-faint); font-size: .85rem; line-height: 1.6; }
+.help :global(section[aria-label="Refund assistant"]) { min-height: 580px; }
+.notice { margin: 4px auto 0; color: var(--ink-faint); text-align: center; font-size: .72rem; }
+@media (max-width: 640px) {
+  .header { flex-wrap: wrap; }
+  .header .brand { order: 1; }
+  .demoBadge { order: 2; }
+  .nav { order: 3; width: 100%; justify-content: space-between; }
+  .nav button { flex: 1; }
+}

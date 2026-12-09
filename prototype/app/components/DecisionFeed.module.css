@@ -41,3 +41,6 @@
   .row { grid-template-columns: 8px 60px 1fr auto; }
   .what, .reason { display: none; }
 }
+.row { font-size: 0.75rem; }
+.who { font-weight: 500; }
+.pip { border-radius: 0; }

@@ -21,6 +21,11 @@ deterministic three-agent sandbox, evaluates scenarios through the real policy
 engine, commits allowed budget reservations, controls live revocation state,
 and resolves high-risk requests through the operator approval queue.
 
+Refund cases that pass policy continue to the protected action connector. Its
+demo rail records an order-bound, idempotent result and commits the reservation;
+it does not contact a merchant or move money. The customer complaint and cited
+evidence remain unverified prototype inputs.
+
 ## Run locally
 
 The simplest way to start both services is from the repository root:

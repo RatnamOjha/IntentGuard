@@ -19,6 +19,7 @@ build/
 *.egg-info/
 .pnpm-store/
 .tools/
+/.runtime/
 
 # Personal working notes, not part of the public repo
 /Workflow.md

@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import sys
 import os
+import tempfile
 import unittest
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 
@@ -20,6 +22,7 @@ from intentguard.policy import (
     PolicyEvaluationError,
     PolicyVersion,
     PostgresPolicyRepository,
+    default_policy_source,
     find_opa_executable,
     initial_policy,
 )
@@ -27,6 +30,19 @@ from tests.jwt_test_support import AUDIENCE, ISSUER, JWKS, bearer
 
 
 OPA = find_opa_executable()
+
+
+class DefaultPolicySourceTest(unittest.TestCase):
+    def test_explicit_path_is_used(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            policy_path = Path(directory) / "authorization.rego"
+            policy_path.write_text("package intentguard.test", encoding="utf-8")
+            with patch.dict(
+                os.environ, {"INTENTGUARD_POLICY_SOURCE": str(policy_path)}
+            ):
+                self.assertEqual(
+                    "package intentguard.test", default_policy_source()
+                )
 
 # CI installs OPA, so a skip there means the binary was installed and never
 # found -- which is how a broken lookup once let CI report green while every
@@ -401,7 +417,7 @@ class ClaimFixture:
         fresh_regret = RefundClaim(ClaimReason.CHANGED_MIND, Decimal("500"), 3)
         stale_regret = RefundClaim(ClaimReason.CHANGED_MIND, Decimal("500"), 30)
         return [
-            ("no claim, inside every limit", self.request("refund_order", "380")),
+            ("missing required claim", self.request("refund_order", "380")),
             ("defect with photo, full refund",
              self.request("refund_order", "4200", claim=defect_photo)),
             ("defect with photo, over the agent's limit",
@@ -429,13 +445,15 @@ class ClaimFixture:
              self.request("issue_goodwill_credit", "900", claim=fresh_regret)),
             ("claim on an action that settles nothing",
              self.request("cancel_subscription", "100", claim=defect_photo)),
-            ("high risk", self.request("refund_order", "380", risk=90)),
+            ("high risk", self.request("refund_order", "380", risk=90, claim=defect_photo)),
             ("flagged merchant category",
              self.request("refund_order", "380",
-                          attributes={"merchant_category": "cash_equivalent"})),
-            ("large payout", self.request("refund_order", "4900")),
+                          attributes={"merchant_category": "cash_equivalent"}, claim=defect_photo)),
+            ("large payout", self.request("refund_order", "4900", claim=RefundClaim(
+                 ClaimReason.DEFECT, Decimal("4900"), 1, frozenset({"photo"})
+             ))),
             ("over the agent's per-action limit",
-             self.request("refund_order", "9000")),
+             self.request("refund_order", "9000", claim=defect_photo)),
         ]
 
 
@@ -540,9 +558,10 @@ class RemedyIsReportedTest(ClaimFixture, unittest.TestCase):
                     "not have.",
                 )
 
-    def test_a_request_without_a_claim_reports_no_remedy(self) -> None:
+    def test_a_refund_without_a_claim_is_denied_and_reports_no_remedy(self) -> None:
         request = self.request("refund_order", "380")
         for name, record in self.records(request):
             with self.subTest(engine=name):
-                self.assertEqual(Decision.ALLOW, record.decision)
+                self.assertEqual(Decision.DENY, record.decision)
+                self.assertIn("CLAIM_REQUIRED", {finding.code for finding in record.findings})
                 self.assertIsNone(record.remedy)
