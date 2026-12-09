@@ -23,6 +23,7 @@ ENV NODE_ENV=production
 WORKDIR /app
 RUN apt-get update \
     && apt-get upgrade --yes \
+    && rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system intentguard \
     && useradd --system --gid intentguard --home-dir /app intentguard
