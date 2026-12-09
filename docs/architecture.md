@@ -42,7 +42,7 @@ flowchart LR
     HA --> GW
 
     GW -->|"Allow"| KMS["Lease Signer / KMS"]
-    KMS -->|"Signed execution lease"| API["Protected Booking Connector"]
+    KMS -->|"Signed execution lease"| API["Protected Action Connector"]
     API -->|"Execution result"| GW
     GW -->|"Commit / Release"| BR
 
@@ -184,3 +184,15 @@ The remaining evolution is:
   coordination that is never authoritative state;
 - move the hash-chained audit stream into immutable external archive storage;
 - move signing keys from process configuration to a managed KMS/HSM boundary.
+
+## Refund demo path
+
+For a refund case, the gateway signs a lease containing the request,
+reservation, action, amount, currency, and a hash of the order reference. The
+connector verifies the signature, checks that exact context, confirms the
+fleet epoch, enforces request idempotency, and then calls the deterministic
+demo refund rail. It reports the outcome to the authenticated gateway, which
+commits the budget reservation and writes `connector.refund.succeeded` to the
+audit chain. The demo rail never contacts a merchant or payment provider and
+does not move money. Real provider execution still needs idempotency and
+ambiguous-outcome reconciliation.

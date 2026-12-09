@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import base64
 from binascii import Error as BinasciiError
+import hashlib
+import json
 import os
+import re
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from threading import Lock
 from time import perf_counter
 from typing import Any, Callable
+from uuid import uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.encoders import jsonable_encoder
@@ -19,7 +23,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
 
 from .agent import GovernedAgent, build_planner
-from .claims import ClaimPayload
+from .claims import ClaimPayload, EvidenceArtifactPayload
 from .abuse import (
     AbuseLimits,
     RateLimiter,
@@ -38,6 +42,13 @@ from .benchmark import api_probe_request, create_api_probe_engine, run_benchmark
 from .audit import AuditRetentionPolicy, PostgresAuditLedger
 from .budget import PostgresBudgetLedger
 from .config import load_env_file
+from .catalogue import (
+    CATALOGUE,
+    CatalogueQueryAssistant,
+    ShoppingConstraints,
+    search_catalogue,
+)
+from .shop_orders import ShopOrderRepository
 from .intent import (
     InMemoryIntentKeyRegistry,
     InMemoryNonceStore,
@@ -50,6 +61,7 @@ from .intent import (
     validate_public_key,
 )
 from .execution_lease import (
+    ExecutionLeaseVerifier,
     ExecutionLeaseSigner,
     InMemoryLeaseKeyRegistry,
     PostgresLeaseKeyRegistry,
@@ -64,8 +76,11 @@ from .evidence import (
 from .models import (
     ActionRequest,
     AgentProfile,
+    ClaimReason,
+    EvidenceArtifact,
     EvidenceKind,
     IntentPassport,
+    RefundClaim,
 )
 from .observability import install_observability, observation_fields, operation_span
 from .policy_engine import PolicyEngine
@@ -79,6 +94,7 @@ from .policy import (
     find_opa_executable,
     initial_policy,
 )
+from .shop_connector import ProtectedSimulatedCheckout
 from .tenancy import (
     DEFAULT_ORG_ID,
     ApiKeyError,
@@ -340,6 +356,13 @@ class ReservationCommit(BaseModel):
     lease_id: str
 
 
+class RefundCommit(ReservationCommit):
+    order_reference: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9._:-]+$")
+    provider_reference: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
+    amount: Decimal = Field(gt=0, allow_inf_nan=False)
+    currency: str = Field(min_length=3, max_length=3)
+
+
 class ReservationRelease(BaseModel):
     reason: str = Field(min_length=1, max_length=500)
 
@@ -360,6 +383,33 @@ class AgentMessage(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
     agent_id: str = Field(min_length=1, max_length=100)
     customer_id: str = Field(min_length=1, max_length=100)
+    submission_id: str | None = Field(default=None, min_length=1, max_length=100)
+    evidence: list[EvidenceArtifactPayload] = Field(default_factory=list, max_length=10)
+
+
+class ShopMessage(BaseModel):
+    message: str = Field(min_length=1, max_length=1000)
+    conversation_id: str = Field(min_length=1, max_length=100)
+
+
+class ShopCartItem(BaseModel):
+    product_id: str = Field(min_length=1, max_length=100)
+    size: str = Field(min_length=1, max_length=12)
+    quantity: int = Field(default=1, ge=1, le=10)
+
+
+class ShopApprovalRequest(BaseModel):
+    cart_version: int = Field(ge=0)
+    expected_total: Decimal = Field(gt=0, allow_inf_nan=False)
+    spending_ceiling: Decimal = Field(gt=0, allow_inf_nan=False)
+    require_returnable: bool = True
+    submission_id: str = Field(min_length=1, max_length=100)
+
+
+class ShopCheckoutRequest(BaseModel):
+    approval_id: str = Field(min_length=1, max_length=100)
+    cart_version: int = Field(ge=0)
+    expected_total: Decimal = Field(gt=0, allow_inf_nan=False)
 
 
 class PolicySource(BaseModel):
@@ -516,6 +566,8 @@ def create_app(
     abuse_limits: AbuseLimits | None = None,
     rate_limiter: RateLimiter | None = None,
     tenancy: TenancyStore | None = None,
+    shop_order_repository: ShopOrderRepository | None = None,
+    catalogue_query_assistant: CatalogueQueryAssistant | None = None,
 ) -> FastAPI:
     """Create an application with an injectable engine for tests and deployment."""
 
@@ -583,6 +635,45 @@ def create_app(
     app.state.benchmark_probe_engine = create_api_probe_engine()
     app.state.demo_bootstrapped = False
     app.state.agent = GovernedAgent(app.state.engine, planner=build_planner())
+    # The Render public demo has no operator UI or operator credentials. Seed
+    # only the bounded sample fleet so customer-scoped demo sessions can use
+    # the same policy path without exposing the local admin bootstrap route.
+    if os.getenv("INTENTGUARD_PUBLIC_DEMO", "").strip() == "1":
+        seed_demo_engine(app.state.engine)
+        app.state.demo_bootstrapped = True
+    # This demo has no merchant order connector. Keep clearly labelled local
+    # fixtures and per-customer collection state; production integrations must
+    # replace this lookup with an authenticated merchant adapter.
+    app.state.demo_orders = {
+        "ORD-8819": {"customer_id": "demo-customer", "amount": Decimal("400"), "currency": "INR", "days_since_delivery": 2},
+        "ORD-88410": {"customer_id": "demo-customer", "amount": Decimal("2400"), "currency": "INR", "days_since_delivery": 2},
+        "ORD-0000": {"customer_id": "another-demo-customer", "amount": Decimal("1000"), "currency": "INR", "days_since_delivery": 4},
+    }
+    app.state.refund_conversations = {}
+    app.state.refund_submissions = {}
+    app.state.shop_conversations = {}
+    app.state.catalogue_query_assistant = (
+        catalogue_query_assistant or CatalogueQueryAssistant.from_env()
+    )
+    app.state.shop_carts = {}
+    app.state.catalogue_stock = {
+        product.product_id: dict(product.stock) for product in CATALOGUE
+    }
+    app.state.shop_approvals = {}
+    app.state.shop_approval_submissions = {}
+    shop_order_db_path = os.getenv("INTENTGUARD_SHOP_DB_PATH")
+    app.state.shop_order_repository = shop_order_repository or (
+        ShopOrderRepository(shop_order_db_path) if shop_order_db_path else None
+    )
+    if app.state.shop_order_repository is not None:
+        app.state.shop_order_repository.ensure_inventory({
+            product.product_id: dict(product.stock) for product in CATALOGUE
+        })
+        app.state.catalogue_stock = app.state.shop_order_repository.inventory()
+    app.state.shop_orders = {}
+    app.state.shop_checkout = None
+    app.state.shop_checkout_lock = Lock()
+    app.state.shop_approval_lock = Lock()
     app.state.authenticator = authenticator or JwksAuthenticator.from_env()
     app.state.tenancy = tenancy
     # Whether organisations exist at all, which is a different question from
@@ -973,6 +1064,28 @@ def create_app(
     ) -> list[dict[str, Any]]:
         return jsonable_encoder(policy_service().repository.list())
 
+    @app.get("/v1/refund-policy", tags=["policies"])
+    def active_refund_policy(
+        principal: Principal = Depends(operations_reader),
+    ) -> dict[str, Any]:
+        """Expose policy provenance to authorized operators without a UI copy."""
+        engine = governance_engine()
+        service = app.state.policy_service
+        if isinstance(engine.policy_evaluator, OpaCliPolicyEvaluator) and service:
+            active = service.repository.active()
+            return {
+                "evaluator": "opa_rego",
+                "version": active.version_id if active else engine.policy_version,
+                "source_path": "published Rego policy",
+                "source": active.source if active else None,
+            }
+        return {
+            "evaluator": "builtin",
+            "version": engine.policy_version,
+            "source_path": "src/intentguard/policy_engine.py",
+            "source": None,
+        }
+
     @app.post("/v1/policies/validate", tags=["policies"])
     def validate_policy(
         payload: PolicySource,
@@ -1326,6 +1439,47 @@ def create_app(
                 "reservation_id": reservation_id,
                 "request_id": reservation.request_id,
                 "connector_subject": principal.subject,
+            },
+        )
+        return jsonable_encoder(reservation)
+
+    @app.post(
+        "/v1/connectors/reservations/{reservation_id}/refund-commit",
+        tags=["connectors", "enforcement"],
+    )
+    def connector_commit_refund(
+        reservation_id: str,
+        payload: RefundCommit,
+        principal: Principal = Depends(connector_principal),
+    ) -> dict[str, Any]:
+        existing = governance_engine().get_reservation(reservation_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Unknown reservation.")
+        if existing.amount != payload.amount or existing.currency != payload.currency:
+            raise HTTPException(
+                status_code=409,
+                detail="The refund amount does not match its reservation.",
+            )
+        try:
+            reservation = governance_engine().commit_reservation(
+                reservation_id, lease_id=payload.lease_id
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        governance_engine().audit_ledger.append(
+            "connector.refund.succeeded",
+            {
+                "reservation_id": reservation_id,
+                "request_id": reservation.request_id,
+                "agent_id": reservation.agent_id,
+                "order_reference": payload.order_reference,
+                "provider_reference": payload.provider_reference,
+                "amount": payload.amount,
+                "currency": payload.currency,
+                "connector_subject": principal.subject,
+                "demo_rail": True,
             },
         )
         return jsonable_encoder(reservation)
@@ -1739,6 +1893,475 @@ def create_app(
         )
         return jsonable_encoder(key)
 
+    @app.get("/v1/catalogue", tags=["shop"])
+    def list_catalogue(
+        principal: Principal = Depends(customer_principal),
+    ) -> list[dict[str, Any]]:
+        """Read-only, authenticated view of the controlled demo catalogue."""
+        return [
+            {**product.as_dict(), "available_sizes": [
+                size for size in product.sizes
+                if app.state.catalogue_stock[product.product_id].get(size, 0) > 0
+            ]}
+            for product in CATALOGUE
+        ]
+
+    @app.post("/v1/shop/chat", tags=["shop"])
+    def shop_chat(
+        payload: ShopMessage,
+        principal: Principal = Depends(customer_principal),
+    ) -> dict[str, Any]:
+        """Extract bounded filters, then let the backend search known products."""
+        customer_id = require_claim(principal, "customer_id")
+        key = (customer_id, payload.conversation_id)
+        state = app.state.shop_conversations.get(key)
+        if state is None:
+            state = {"constraints": ShoppingConstraints()}
+            app.state.shop_conversations[key] = state
+        constraints: ShoppingConstraints = state["constraints"]
+        constraints.update_from(payload.message)
+        assistant: CatalogueQueryAssistant | None = app.state.catalogue_query_assistant
+        extracted = assistant.extract(payload.message, constraints.as_dict()) if assistant else None
+        if extracted:
+            for field_name in ("category", "color", "max_price", "returnable", "size"):
+                value = extracted.get(field_name)
+                if value is not None:
+                    if field_name == "max_price":
+                        value = Decimal(str(value))
+                    setattr(constraints, field_name, value)
+        products = search_catalogue(constraints, stock=app.state.catalogue_stock)
+        if not products:
+            assistant_message = (
+                "I couldn’t find a product matching every constraint you gave. "
+                "I have not relaxed any of them. Would you like to change the "
+                "colour, budget, return requirement, or category?"
+            )
+            state["last_product_ids"] = []
+            response_status = "no_match"
+        else:
+            comparisons = "; ".join(
+                f"{product.name} is ₹{product.price:,.0f} with a "
+                f"{product.return_days}-day return window"
+                for product in products[:3]
+            )
+            assistant_message = (
+                f"I found {len(products)} matching items in the demo catalogue. "
+                f"From the catalogue: {comparisons}. "
+                + (
+                    "What size should I check?"
+                    if constraints.size is None and constraints.category in {"kurta", "sneaker"}
+                    else "Choose a variant to see it in your cart."
+                )
+            )
+            state["last_product_ids"] = [product.product_id for product in products]
+            response_status = "results"
+        return {
+            "status": response_status,
+            "assistant_message": assistant_message,
+            "conversation_id": payload.conversation_id,
+            "constraints": constraints.as_dict(),
+            "products": [
+                {**product.as_dict(), "available_sizes": [
+                    size for size in product.sizes
+                    if app.state.catalogue_stock[product.product_id].get(size, 0) > 0
+                ]}
+                for product in products
+            ],
+            "catalogue_source": "IntentGuard demo catalogue",
+            "query_interpreter": "model" if extracted is not None else "deterministic_fallback",
+        }
+
+    def cart_body(customer_id: str) -> dict[str, Any]:
+        cart = app.state.shop_carts.setdefault(customer_id, {"version": 0, "items": {}})
+        products_by_id = {product.product_id: product for product in CATALOGUE}
+        rows: list[dict[str, Any]] = []
+        subtotal = Decimal("0")
+        shipping = Decimal("0")
+        for (product_id, size), quantity in sorted(cart["items"].items()):
+            product = products_by_id[product_id]
+            line_total = product.price * quantity
+            subtotal += line_total
+            shipping += product.shipping_fee
+            rows.append({
+                **product.as_dict(),
+                "available_sizes": [
+                    variant for variant in product.sizes
+                    if app.state.catalogue_stock[product_id].get(variant, 0) > 0
+                ],
+                "size": size,
+                "quantity": quantity,
+                "line_total": str(line_total),
+            })
+        return {
+            "version": cart["version"],
+            "items": rows,
+            "subtotal": str(subtotal),
+            "shipping": str(shipping),
+            "total": str(subtotal + shipping),
+            "currency": "INR",
+            "catalogue_source": "IntentGuard demo catalogue",
+        }
+
+    def cart_digest(customer_id: str, cart: dict[str, Any]) -> str:
+        canonical = {
+            "customer_id": customer_id,
+            "version": cart["version"],
+            "total": cart["total"],
+            "items": [
+                {
+                    "product_id": item["product_id"],
+                    "size": item["size"],
+                    "quantity": item["quantity"],
+                    "price": item["price"],
+                    "shipping_fee": item["shipping_fee"],
+                    "return_days": item["return_days"],
+                }
+                for item in cart["items"]
+            ],
+        }
+        raw = json.dumps(canonical, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def checkout_connector() -> ProtectedSimulatedCheckout:
+        existing = app.state.shop_checkout
+        if existing is not None:
+            return existing
+        signer = governance_engine().lease_signer
+        if signer is None:
+            raise HTTPException(
+                status_code=503,
+                detail="A signed lease is not configured for checkout.",
+            )
+        app.state.shop_checkout = ProtectedSimulatedCheckout(
+            engine=governance_engine(),
+            verifier=ExecutionLeaseVerifier(
+                audience=signer.audience,
+                key_registry=signer.key_registry,
+            ),
+        )
+        return app.state.shop_checkout
+
+    @app.get("/v1/shop/cart", tags=["shop"])
+    def get_shop_cart(
+        principal: Principal = Depends(customer_principal),
+    ) -> dict[str, Any]:
+        return cart_body(require_claim(principal, "customer_id"))
+
+    @app.post("/v1/shop/cart/items", tags=["shop"])
+    def add_shop_cart_item(
+        payload: ShopCartItem,
+        principal: Principal = Depends(customer_principal),
+    ) -> dict[str, Any]:
+        customer_id = require_claim(principal, "customer_id")
+        product = next((row for row in CATALOGUE if row.product_id == payload.product_id), None)
+        if product is None:
+            raise HTTPException(status_code=404, detail="No such catalogue product.")
+        size = payload.size.upper()
+        available = app.state.catalogue_stock[product.product_id].get(size, 0)
+        if available <= 0:
+            raise HTTPException(status_code=409, detail="That variant is unavailable.")
+        cart = app.state.shop_carts.setdefault(customer_id, {"version": 0, "items": {}})
+        line_key = (product.product_id, size)
+        next_quantity = cart["items"].get(line_key, 0) + payload.quantity
+        if next_quantity > min(available, 10):
+            raise HTTPException(status_code=409, detail="The requested quantity exceeds current demo stock.")
+        cart["items"][line_key] = next_quantity
+        cart["version"] += 1
+        return cart_body(customer_id)
+
+    @app.delete("/v1/shop/cart/items/{product_id}/{size}", tags=["shop"])
+    def remove_shop_cart_item(
+        product_id: str,
+        size: str,
+        principal: Principal = Depends(customer_principal),
+    ) -> dict[str, Any]:
+        customer_id = require_claim(principal, "customer_id")
+        cart = app.state.shop_carts.setdefault(customer_id, {"version": 0, "items": {}})
+        key = (product_id, size.upper())
+        if key not in cart["items"]:
+            raise HTTPException(status_code=404, detail="No such cart line.")
+        del cart["items"][key]
+        cart["version"] += 1
+        return cart_body(customer_id)
+
+    @app.post("/v1/shop/approval", tags=["shop"])
+    def approve_shop_cart(
+        payload: ShopApprovalRequest,
+        principal: Principal = Depends(customer_principal),
+    ) -> dict[str, Any]:
+        with app.state.shop_approval_lock:
+            return approve_shop_cart_locked(payload, principal)
+
+    def approve_shop_cart_locked(
+        payload: ShopApprovalRequest,
+        principal: Principal,
+    ) -> dict[str, Any]:
+        """Record an explicit authenticated-session approval for one cart snapshot."""
+        customer_id = require_claim(principal, "customer_id")
+        submission_key = (customer_id, payload.submission_id)
+        cached = app.state.shop_approval_submissions.get(submission_key)
+        if cached is not None:
+            return cached
+
+        cart = cart_body(customer_id)
+        if not cart["items"]:
+            raise HTTPException(status_code=409, detail="Add an item before approving a cart.")
+        if payload.cart_version != cart["version"] or payload.expected_total != Decimal(cart["total"]):
+            raise HTTPException(status_code=409, detail="The cart changed. Review the latest total before approving it.")
+        if payload.spending_ceiling < Decimal(cart["total"]):
+            raise HTTPException(status_code=422, detail="The approved spending ceiling must cover the exact cart total.")
+        # The demo shopper agent has a company-set per-action limit. A customer
+        # cannot raise that limit through a larger consent amount.
+        shopper_max = Decimal("20000")
+        if payload.spending_ceiling > shopper_max:
+            raise HTTPException(status_code=422, detail=f"This demo checkout is capped at {shopper_max} INR per purchase.")
+        if payload.require_returnable and any(int(item["return_days"]) <= 0 for item in cart["items"]):
+            raise HTTPException(status_code=409, detail="This cart includes a final-sale item, so it does not meet your return requirement.")
+
+        engine = governance_engine()
+        if not any(item["agent_id"] == "agt_shop_01" for item in engine.list_agent_states()):
+            engine.register_agent(AgentProfile(
+                agent_id="agt_shop_01",
+                name="IntentGuard Shop",
+                allowed_actions=frozenset({"pay_external_merchant"}),
+                max_action_amount=shopper_max,
+                daily_budget=Decimal("50000"),
+            ))
+        digest = cart_digest(customer_id, cart)
+        approval_id = f"shop_approval_{uuid4().hex}"
+        intent = IntentPassport(
+            intent_id=f"intent_{approval_id}",
+            customer_id=customer_id,
+            agent_id="agt_shop_01",
+            action="pay_external_merchant",
+            max_amount=payload.spending_ceiling,
+            currency=cart["currency"],
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+            required_attributes={
+                "cart_digest": digest,
+                "merchant": "intentguard-demo-store",
+            },
+            issuer="authenticated-shopper-session",
+        )
+        # This is a server-side intent created after an authenticated explicit
+        # approval; it is not described as a customer cryptographic signature.
+        engine.register_intent(intent, verify=False)
+        state = {
+            "approval_id": approval_id,
+            "customer_id": customer_id,
+            "intent_id": intent.intent_id,
+            "cart_version": cart["version"],
+            "digest": digest,
+            "expected_total": Decimal(cart["total"]),
+            "ceiling": payload.spending_ceiling,
+            "require_returnable": payload.require_returnable,
+            "expires_at": intent.expires_at,
+            "status": "awaiting_confirmation",
+            "response": None,
+        }
+        app.state.shop_approvals[approval_id] = state
+        engine.audit_ledger.append("shop.customer_approval.recorded", {
+            "approval_id": approval_id,
+            "customer_id": customer_id,
+            "cart_version": cart["version"],
+            "cart_digest": digest,
+            "expected_total": cart["total"],
+            "spending_ceiling": payload.spending_ceiling,
+            "require_returnable": payload.require_returnable,
+            "expires_at": intent.expires_at,
+            "approval_method": "authenticated_session_confirmation",
+        })
+        result = {
+            "approval_id": approval_id,
+            "status": "awaiting_confirmation",
+            "cart_version": cart["version"],
+            "expected_total": cart["total"],
+            "spending_ceiling": str(payload.spending_ceiling),
+            "require_returnable": payload.require_returnable,
+            "expires_at": intent.expires_at,
+            "message": "Approval recorded for this cart version and ceiling. Review the exact total and confirm the simulated purchase to continue.",
+            "cryptographic_customer_signature": False,
+        }
+        app.state.shop_approval_submissions[submission_key] = result
+        return jsonable_encoder(result)
+
+    @app.post("/v1/shop/checkout", tags=["shop"])
+    def checkout_shop_cart(
+        payload: ShopCheckoutRequest,
+        principal: Principal = Depends(customer_principal),
+    ) -> dict[str, Any]:
+        with app.state.shop_checkout_lock:
+            return checkout_shop_cart_locked(payload, principal)
+
+    def checkout_shop_cart_locked(
+        payload: ShopCheckoutRequest,
+        principal: Principal,
+    ) -> dict[str, Any]:
+        customer_id = require_claim(principal, "customer_id")
+        approval = app.state.shop_approvals.get(payload.approval_id)
+        if approval is None or approval["customer_id"] != customer_id:
+            raise HTTPException(status_code=404, detail="No such cart approval.")
+        if approval["response"] is not None:
+            if (
+                payload.cart_version != approval["cart_version"]
+                or payload.expected_total != approval["expected_total"]
+            ):
+                raise HTTPException(status_code=409, detail="This approval was already used for a different confirmation.")
+            return approval["response"]
+        if datetime.now(timezone.utc) >= approval["expires_at"]:
+            raise HTTPException(status_code=409, detail="The cart approval expired. Review and approve the cart again.")
+
+        cart = cart_body(customer_id)
+        digest = cart_digest(customer_id, cart)
+        if (
+            not cart["items"]
+            or cart["version"] != approval["cart_version"]
+            or cart["version"] != payload.cart_version
+            or Decimal(cart["total"]) != approval["expected_total"]
+            or Decimal(cart["total"]) != payload.expected_total
+            or digest != approval["digest"]
+        ):
+            raise HTTPException(status_code=409, detail="Price, stock, or cart contents changed. Review the updated cart and approve it again.")
+        for item in cart["items"]:
+            product = next(row for row in CATALOGUE if row.product_id == item["product_id"])
+            if app.state.catalogue_stock[product.product_id].get(item["size"], 0) < item["quantity"]:
+                raise HTTPException(status_code=409, detail="A selected variant is no longer available. Update the cart and confirm again.")
+            if approval["require_returnable"] and product.return_days <= 0:
+                raise HTTPException(status_code=409, detail="A selected item no longer meets the approved return requirement.")
+
+        request_id = f"shop_{digest[:20]}_{approval['approval_id'][-12:]}"
+        action = ActionRequest(
+            request_id=request_id,
+            agent_id="agt_shop_01",
+            customer_id=customer_id,
+            action="pay_external_merchant",
+            amount=Decimal(cart["total"]),
+            currency=cart["currency"],
+            intent_id=approval["intent_id"],
+            risk_score=0,
+            attributes={"cart_digest": digest, "merchant": "intentguard-demo-store"},
+            submitted_by=principal.subject,
+        )
+        result = governance_engine().authorize_action(action)
+        decision = result.decision.decision.value
+        if decision != "allow" or result.lease is None or result.reservation is None:
+            status_value = "pending_review" if decision == "review" else "denied"
+            body = {
+                "status": status_value,
+                "payment_status": "not_started",
+                "order": None,
+                "decision": jsonable_encoder(result.decision),
+                "message": "A human must review this cart before any simulated payment." if decision == "review" else "IntentGuard denied this cart. No payment was attempted.",
+            }
+            approval["status"] = status_value
+            approval["response"] = jsonable_encoder(body)
+            return approval["response"]
+
+        try:
+            payment = checkout_connector().execute(
+                request_id=request_id,
+                reservation_id=result.reservation.reservation_id,
+                lease_token=result.lease.token,
+                amount=Decimal(cart["total"]),
+                currency=cart["currency"],
+                cart_digest=digest,
+                approval_id=approval["approval_id"],
+            )
+        except Exception as exc:
+            try:
+                governance_engine().release_reservation(
+                    result.reservation.reservation_id,
+                    reason="simulated_checkout_rejected",
+                )
+            except (KeyError, ValueError):
+                pass
+            governance_engine().audit_ledger.append("connector.shop_payment.rejected", {
+                "request_id": request_id,
+                "reservation_id": result.reservation.reservation_id,
+                "reason_type": type(exc).__name__,
+            })
+            raise HTTPException(status_code=409, detail="The simulated checkout could not verify the lease. No order was created.") from exc
+
+        if payment["status"] != "payment_succeeded":
+            body = {
+                "status": "payment_failed",
+                "payment_status": "failed",
+                "order": None,
+                "payment_rail": "simulated",
+                "message": "The simulated payment failed. No order was created and the held budget was released.",
+            }
+            approval["status"] = "payment_failed"
+            approval["response"] = jsonable_encoder(body)
+            return approval["response"]
+
+        order_id = f"SHOP-{uuid4().hex[:12].upper()}"
+        order = {
+            "order_id": order_id,
+            "customer_id": customer_id,
+            "status": "created",
+            "payment_status": "succeeded",
+            "payment_rail": "simulated",
+            "payment_reference": payment["payment_reference"],
+            "total": cart["total"],
+            "currency": cart["currency"],
+            "cart_version": cart["version"],
+            "created_at": datetime.now(timezone.utc),
+            "items": cart["items"],
+            "catalogue_source": "IntentGuard demo catalogue",
+        }
+        order["request_id"] = request_id
+        encoded_order = jsonable_encoder(order)
+        order_repository: ShopOrderRepository | None = app.state.shop_order_repository
+        if order_repository is not None:
+            quantities = {
+                (item["product_id"], item["size"]): item["quantity"]
+                for item in cart["items"]
+            }
+            order_repository.save(
+                encoded_order,
+                request_id=request_id,
+                stock_quantities=quantities,
+            )
+            app.state.catalogue_stock = order_repository.inventory()
+        else:
+            app.state.shop_orders.setdefault(customer_id, []).append(encoded_order)
+            for item in cart["items"]:
+                app.state.catalogue_stock[item["product_id"]][item["size"]] -= item["quantity"]
+        governance_engine().audit_ledger.append("shop.order.created", {
+            "order_id": order_id,
+            "customer_id": customer_id,
+            "request_id": request_id,
+            "amount": cart["total"],
+            "currency": cart["currency"],
+            "payment_rail": "simulated",
+            "item_count": len(cart["items"]),
+        })
+        cart_state = app.state.shop_carts[customer_id]
+        cart_state["items"].clear()
+        cart_state["version"] += 1
+        approval["status"] = "order_created"
+        body = {
+            "status": "order_created",
+            "payment_status": "succeeded",
+            "payment_rail": "simulated",
+            "order": encoded_order,
+            "decision": jsonable_encoder(result.decision),
+            "message": "Simulated payment succeeded and the demo order was created. No real money moved.",
+            "idempotent_replay": payment["idempotent_replay"],
+        }
+        approval["response"] = jsonable_encoder(body)
+        return approval["response"]
+
+    @app.get("/v1/shop/orders", tags=["shop"])
+    def list_shop_orders(
+        principal: Principal = Depends(customer_principal),
+    ) -> list[dict[str, Any]]:
+        customer_id = require_claim(principal, "customer_id")
+        repository: ShopOrderRepository | None = app.state.shop_order_repository
+        if repository is not None:
+            return repository.list_for_customer(customer_id)
+        return jsonable_encoder(app.state.shop_orders.get(customer_id, []))
+
     @app.post("/v1/agent/message", tags=["agent"])
     def agent_message(
         payload: AgentMessage,
@@ -1752,18 +2375,190 @@ def create_app(
 
         customer_id = require_claim(principal, "customer_id")
         require_match(payload.customer_id, customer_id, "customer")
+        cache_key = (
+            customer_id,
+            payload.agent_id,
+            payload.submission_id,
+        ) if payload.submission_id else None
+        if cache_key and cache_key in app.state.refund_submissions:
+            return app.state.refund_submissions[cache_key]
         observation_fields(
             customer_id=customer_id,
             agent_id=payload.agent_id,
         )
         conversation: GovernedAgent = app.state.agent
+
+        session_key = (customer_id, payload.agent_id)
+        sessions = app.state.refund_conversations
+        state = sessions.get(session_key)
+        order_match = re.search(r"\b(?:ORD|SHOP)-[A-Za-z0-9-]+\b", payload.message, re.I)
+        order_reference = (
+            order_match.group(0).upper()
+            if order_match
+            else (state.get("order_reference") if state else None)
+        )
+        if not order_reference:
+            result = {
+                "reply": "Please share the order ID first (for example, ORD-8819). I’ll check the order record before asking for claim details.",
+                "planner": conversation.planner.name,
+                "decision": None,
+                "blocked_reasons": [],
+                "proposal": None,
+                "authorization": None,
+                "trace": None,
+                "status": "awaiting_information",
+                "order_source": None,
+            }
+            if cache_key:
+                app.state.refund_submissions[cache_key] = result
+            return result
+
+        order = app.state.demo_orders.get(order_reference)
+        order_source = "demo_fixture"
+        if order is None:
+            purchased = next(
+                (item for item in (
+                    app.state.shop_order_repository.list_for_customer(customer_id)
+                    if app.state.shop_order_repository is not None
+                    else app.state.shop_orders.get(customer_id, [])
+                )
+                 if item["order_id"] == order_reference),
+                None,
+            )
+            if purchased is not None:
+                order = {
+                    "customer_id": customer_id,
+                    "amount": Decimal(purchased["total"]),
+                    "currency": purchased["currency"],
+                    "days_since_delivery": 0,
+                }
+                order_source = "shop_order"
+        # Unknown and another customer's order intentionally look identical.
+        if order is None or order["customer_id"] != customer_id:
+            result = {
+                "reply": "I couldn’t find an order available to your account. Check the ID or contact support; no refund was proposed.",
+                "planner": conversation.planner.name,
+                "decision": None,
+                "blocked_reasons": [],
+                "proposal": None,
+                "authorization": None,
+                "trace": None,
+                "status": "awaiting_information",
+                "order_source": None,
+            }
+            if cache_key:
+                app.state.refund_submissions[cache_key] = result
+            return result
+
+        if state is None or state.get("order_reference") != order_reference:
+            state = {
+                "order_reference": order_reference,
+                "reason": None,
+                "evidence": {},
+                "submissions": set(),
+            }
+            sessions[session_key] = state
+
+        # References are accepted only when the authenticated customer can
+        # read the stored artifact and its stored kind matches the citation.
+        for artifact in payload.evidence:
+            stored = app.state.evidence_store.get(
+                artifact.reference, org_id=evidence_scope(principal)
+            )
+            if (
+                stored is None
+                or stored.kind is not artifact.kind
+                or not may_read_evidence(
+                    stored,
+                    roles=principal.roles,
+                    subject=principal.subject,
+                    customer_id=principal.customer_id,
+                )
+            ):
+                raise HTTPException(status_code=404, detail="No such evidence.")
+            state["evidence"][artifact.reference] = artifact.kind
+
+        lower_message = payload.message.lower()
+        reason_patterns = (
+            (ClaimReason.DEFECT, r"\b(damag(ed|e)?|broken|defect(ive)?)\b"),
+            (ClaimReason.NOT_DELIVERED, r"\b(not delivered|never arrived|missing parcel)\b"),
+            (ClaimReason.LATE, r"\b(late|delayed|arrived after)\b"),
+            (ClaimReason.CHANGED_MIND, r"\b(changed my mind|change of mind|no longer want)\b"),
+        )
+        for candidate, pattern in reason_patterns:
+            if re.search(pattern, lower_message):
+                state["reason"] = candidate
+                break
+
+        source_copy = (
+            f"I found {order_reference} in your simulated order history: "
+            if order_source == "shop_order"
+            else f"I found {order_reference} in the IntentGuard demo order fixtures: "
+        )
+        prefix = (
+            source_copy
+            + f"{order['amount']} {order['currency']}, recorded {order['days_since_delivery']} days since delivery. "
+            + ("This is a simulated order record. " if order_source == "shop_order" else "These are demo records, not a live merchant lookup. ")
+        )
+        if state["reason"] is None:
+            result = {
+                "reply": prefix + "What went wrong? Choose one: arrived damaged/defective, not delivered, arrived late, or changed your mind. I won’t guess the reason.",
+                "planner": conversation.planner.name,
+                "decision": None,
+                "blocked_reasons": [],
+                "proposal": None,
+                "authorization": None,
+                "trace": None,
+                "status": "awaiting_information",
+                "order_source": order_source,
+            }
+            if cache_key:
+                app.state.refund_submissions[cache_key] = result
+            return result
+
+        evidence_items = tuple(
+            EvidenceArtifact(kind=kind, reference=reference)
+            for reference, kind in sorted(state["evidence"].items())
+        )
+        evidence_kinds = {item.kind.value for item in evidence_items}
+        if state["reason"] is ClaimReason.DEFECT and "photo" not in evidence_kinds:
+            evidence_note = (
+                " No product photo is attached. A photo can be reviewed by a person, "
+                "but it cannot by itself prove damage or authenticity."
+            )
+        else:
+            evidence_note = (
+                " Evidence references are stored customer uploads; their contents are untrusted "
+                "and have not been automatically verified."
+                if evidence_items else " No evidence has been uploaded."
+            )
+        trusted_claim = RefundClaim(
+            reason=state["reason"],
+            order_value=order["amount"],
+            days_since_delivery=order["days_since_delivery"],
+            evidence=frozenset(evidence_kinds),
+            order_reference=order_reference,
+            artifacts=evidence_items,
+            complaint=None,
+        )
+        planner_message = (
+            f"Please issue a refund of INR {order['amount']} for order {order_reference}. "
+            f"Verified order value: {order['amount']} {order['currency']}. "
+            f"Verified days since delivery: {order['days_since_delivery']}. "
+            f"Customer-selected policy reason: {state['reason'].value}. "
+            f"Available evidence kinds: {', '.join(sorted(evidence_kinds)) or 'none'}. "
+            "Propose one action only, using this order value and exact reason. "
+            "Do not infer facts from files or invent evidence references. "
+            + evidence_note
+        )
         agent_started_at = perf_counter()
         with operation_span("intentguard.agent.turn", agent_id=payload.agent_id):
             turn = conversation.send(
-                payload.message,
+                planner_message,
                 customer_id=customer_id,
                 agent_id=payload.agent_id,
                 submitted_by=principal.subject,
+                trusted_claim=trusted_claim,
             )
         if turn.trace is not None:
             observation_fields(conversation_trace_id=turn.trace.trace_id)
@@ -1795,9 +2590,21 @@ def create_app(
                 ),
                 lease_id=turn.result.lease.lease_id if turn.result.lease else None,
             )
-        return jsonable_encoder(
+        decision_status = (
+            "pending_review" if turn.decision is not None and turn.decision.value == "review"
+            else "denied" if turn.decision is not None and turn.decision.value == "deny"
+            else "authorized" if turn.decision is not None and turn.decision.value == "allow"
+            else "proposal_failed" if turn.error or (turn.trace and turn.trace.status in {"error", "rejected"})
+            else "awaiting_information"
+        )
+        reply = turn.reply
+        if decision_status == "authorized":
+            reply = f"Authorized for {turn.proposal.amount} {turn.proposal.currency}. No refund has been executed or paid yet; an authorized operator or connector must complete execution."
+        elif decision_status == "pending_review":
+            reply = "This request is pending human review. No execution lease was issued, and no payment has been made. A photo is only supporting material; a reviewer must assess the case."
+        response_body = jsonable_encoder(
             {
-                "reply": turn.reply,
+                "reply": prefix + reply,
                 "planner": conversation.planner.name,
                 "decision": (
                     turn.decision.value if turn.decision is not None else None
@@ -1805,9 +2612,71 @@ def create_app(
                 "blocked_reasons": list(turn.blocked_reasons),
                 "proposal": turn.proposal,
                 "authorization": turn.result,
-                "trace": turn.trace,
+                # Trace diagnostics stay in the audit/observability path. The
+                # browser receives operational metadata, never provider error
+                # bodies or schema diagnostics that may echo hostile input.
+                "trace": replace(turn.trace, error=None) if turn.trace else None,
+                "status": decision_status,
+                "order_source": order_source,
             }
         )
+        if cache_key:
+            app.state.refund_submissions[cache_key] = response_body
+            while len(app.state.refund_submissions) > 1000:
+                app.state.refund_submissions.pop(next(iter(app.state.refund_submissions)))
+        return response_body
+
+    @app.post("/v1/public-demo/refund-consent", tags=["demo"])
+    def public_demo_refund_consent(
+        principal: Principal = Depends(customer_principal),
+    ) -> dict[str, Any]:
+        """Record the narrow refund-agent consent for one public demo session.
+
+        This endpoint is disabled outside the explicitly configured public
+        demo. The session identity comes from the verified JWT; callers cannot
+        choose another customer, agent, action, or limit. The consent is
+        bounded to INR 500, matching the demo agent's server-side per-action
+        cap, and still cannot issue or execute a refund by itself.
+        """
+
+        if os.getenv("INTENTGUARD_PUBLIC_DEMO", "").strip() != "1":
+            raise HTTPException(status_code=404, detail="No such endpoint.")
+        customer_id = require_claim(principal, "customer_id")
+        engine = governance_engine()
+        agent = next(
+            (item for item in engine.list_agent_states() if item["agent_id"] == "agt_refund_01"),
+            None,
+        )
+        if agent is None or not agent["active"]:
+            raise HTTPException(status_code=503, detail="The demo refund helper is unavailable.")
+        consented_at = datetime.now(timezone.utc)
+        intent_id = "public_demo_refund_" + hashlib.sha256(
+            customer_id.encode("utf-8")
+        ).hexdigest()[:24]
+        engine.register_intent(
+            IntentPassport(
+                intent_id=intent_id,
+                customer_id=customer_id,
+                agent_id="agt_refund_01",
+                action="refund_order",
+                max_amount=Decimal("500"),
+                currency="INR",
+                expires_at=consented_at + timedelta(hours=8),
+                issuer="intentguard-public-demo-consent",
+            ),
+            expected_customer_id=customer_id,
+            verify=False,
+        )
+        return {
+            "status": "consent_recorded",
+            "intent_id": intent_id,
+            "agent_id": "agt_refund_01",
+            "action": "refund_order",
+            "max_amount": "500",
+            "currency": "INR",
+            "expires_at": consented_at + timedelta(hours=8),
+            "message": "The demo agent may propose a refund up to INR 500. Policy still decides, and no payment is executed.",
+        }
 
     @app.post("/v1/demo/bootstrap", tags=["demo"])
     def bootstrap_demo(
@@ -1842,6 +2711,22 @@ def create_app(
             policy_evaluator=current.policy_evaluator,
         )
         app.state.demo_bootstrapped = False
+        app.state.refund_conversations.clear()
+        app.state.refund_submissions.clear()
+        app.state.shop_conversations.clear()
+        app.state.shop_carts.clear()
+        app.state.shop_approvals.clear()
+        app.state.shop_approval_submissions.clear()
+        app.state.shop_orders.clear()
+        app.state.catalogue_stock = {
+            product.product_id: dict(product.stock) for product in CATALOGUE
+        }
+        if app.state.shop_order_repository is not None:
+            app.state.shop_order_repository.clear()
+            app.state.shop_order_repository.reset_inventory({
+                product.product_id: dict(product.stock) for product in CATALOGUE
+            })
+        app.state.shop_checkout = None
         app.state.agent = GovernedAgent(
             app.state.engine, planner=build_planner()
         )

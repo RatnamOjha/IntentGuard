@@ -11,6 +11,7 @@ from typing import Any
 from uuid import uuid4
 
 from .audit import AuditLedger
+from .claims import refund_execution_context_hash
 from .budget import (
     BudgetExceeded,
     BudgetLedger,
@@ -1308,6 +1309,13 @@ class PolicyEngine:
             action=request.action,
             amount=request.amount,
             currency=request.currency,
+            context_hash=(
+                refund_execution_context_hash(
+                    request.claim.order_reference if request.claim else None
+                )
+                if request.action in CLAIM_REQUIRED_ACTIONS
+                else ""
+            ),
         )
         if self.lease_signer is not None:
             lease = self.lease_signer.sign(lease)

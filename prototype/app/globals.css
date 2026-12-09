@@ -9,18 +9,18 @@
 
 :root {
   /* Ground */
-  --paper: #fbfaf8;
-  --card: #ffffff;
-  --sunk: #f4f2ee;
+  --paper: #faf7f2;
+  --card: #fffdfa;
+  --sunk: #f4f0e9;
 
   /* Ink */
-  --ink: #16181d;
-  --ink-soft: #4a5058;
-  --ink-faint: #878d96;
+  --ink: #1e1e1e;
+  --ink-soft: #47443f;
+  --ink-faint: #68635c;
 
   /* Line */
-  --line: #e6e3dd;
-  --line-firm: #d5d1c8;
+  --line: color-mix(in srgb, #1e1e1e 12%, transparent);
+  --line-firm: color-mix(in srgb, #1e1e1e 24%, transparent);
 
   /* Verdict — the three outcomes, and the only saturated colour on the page */
   --stop: #b23b32;
@@ -35,17 +35,17 @@
   --hold-wash: #fdf7ea;
   --hold-line: #ecdcb6;
 
-  --accent: #2f4b7c;
+  --accent: #232196;
 
   /* Form */
-  --r-sm: 6px;
-  --r-md: 10px;
-  --r-lg: 16px;
-  --r-xl: 22px;
+  --r-sm: 2px;
+  --r-md: 2px;
+  --r-lg: 2px;
+  --r-xl: 2px;
 
-  --shadow-sm: 0 1px 2px rgb(22 24 29 / 0.05);
-  --shadow-md: 0 2px 8px rgb(22 24 29 / 0.06), 0 1px 2px rgb(22 24 29 / 0.04);
-  --shadow-lg: 0 18px 48px -22px rgb(22 24 29 / 0.28);
+  --shadow-sm: none;
+  --shadow-md: none;
+  --shadow-lg: 0 16px 40px -28px rgb(30 30 30 / 0.28);
 
   /* Motion — one easing, three durations. */
   --ease: cubic-bezier(0.22, 0.68, 0.24, 1);
@@ -53,8 +53,8 @@
   --base: 260ms;
   --slow: 620ms;
 
-  --mono: var(--font-geist-mono, ui-monospace), ui-monospace, SFMono-Regular,
-    Menlo, monospace;
+  --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  --display: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, serif;
 }
 
 * {
@@ -64,10 +64,14 @@
 html {
   background: var(--paper);
   color: var(--ink);
-  font-family: var(--font-geist-sans, system-ui), system-ui, -apple-system,
+  font-family: "Avenir Next", Avenir, system-ui, -apple-system,
     'Segoe UI', sans-serif;
   -webkit-font-smoothing: antialiased;
   min-width: 320px;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
 }
 
 body {

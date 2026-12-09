@@ -70,7 +70,7 @@ PROVIDERS: dict[str, Provider] = {
     "groq": Provider(
         name="groq",
         base_url="https://api.groq.com/openai/v1",
-        default_model="openai/gpt-oss-120b",
+        default_model="openai/gpt-oss-20b",
         key_prefix="gsk_",
     ),
     "openai": Provider(
@@ -122,7 +122,11 @@ def provider_for_key(api_key: str) -> Provider:
 
 
 class PlannerError(RuntimeError):
-    """The planner could not be reached or refused the request."""
+    """A provider, response-format, or proposal-validation failure."""
+
+    def __init__(self, message: str, *, category: str = "provider") -> None:
+        super().__init__(message)
+        self.category = category
 
 
 @dataclass(frozen=True)
@@ -615,7 +619,10 @@ class ChatCompletionsPlanner:
                     try:
                         body = response.json()
                     except ValueError as exc:
-                        raise PlannerError("The model provider returned malformed JSON.") from exc
+                        raise PlannerError(
+                            "The model provider returned malformed JSON.",
+                            category="provider_response",
+                        ) from exc
                     break
                 except httpx.RequestError as exc:
                     last_error = exc
@@ -623,7 +630,8 @@ class ChatCompletionsPlanner:
                         self._sleeper(self.retry_backoff * (2**attempt))
                         continue
                     error = PlannerError(
-                        f"Could not reach {self.provider.name} at {self.base_url}: {exc}"
+                        f"Could not reach {self.provider.name} at {self.base_url}: {type(exc).__name__}",
+                        category="connectivity",
                     )
                     self._set_trace(trace_id, fingerprint, started, attempts, "error", {}, str(error))
                     raise error from exc
@@ -641,18 +649,18 @@ class ChatCompletionsPlanner:
             self._set_trace(trace_id, fingerprint, started, attempts, "no_action", body)
             return None
         if len(calls) > self.max_tool_calls:
-            error = PlannerError("The model exceeded the one-proposal tool-call limit.")
+            error = PlannerError("The model exceeded the one-proposal tool-call limit.", category="invalid_output")
             self._set_trace(trace_id, fingerprint, started, attempts, "rejected", body, str(error))
             raise error
         call = calls[0]
         if call.get("name") != "propose_action":
-            error = PlannerError("The model requested a tool that is not allowlisted.")
+            error = PlannerError("The model requested a tool that is not allowlisted.", category="invalid_output")
             self._set_trace(trace_id, fingerprint, started, attempts, "rejected", body, str(error))
             raise error
         try:
             arguments = json.loads(call["arguments"])
         except (KeyError, TypeError, json.JSONDecodeError) as exc:
-            error = PlannerError("The model produced malformed proposal arguments.")
+            error = PlannerError("The model produced malformed proposal arguments.", category="invalid_output")
             self._set_trace(trace_id, fingerprint, started, attempts, "rejected", body, str(error))
             raise error from exc
         try:
@@ -819,7 +827,16 @@ class ChatCompletionsPlanner:
         try:
             payload = ProposalPayload.model_validate(arguments)
         except ValidationError as exc:
-            raise PlannerError("The model proposal failed structured validation.") from exc
+            # Locations/types are useful diagnostics without exposing field
+            # contents, customer text, or the provider response body.
+            fields = ", ".join(
+                f"{'.'.join(str(part) for part in item.get('loc', ())) or 'proposal'}:{item.get('type', 'invalid')}"
+                for item in exc.errors(include_input=False)
+            )
+            raise PlannerError(
+                f"Model proposal failed schema validation ({fields or 'invalid fields'}).",
+                category="invalid_output",
+            ) from exc
 
         return ProposedAction(
             intent_id=intent.intent_id,
@@ -869,8 +886,8 @@ def build_planner(
         api_key=key,
         provider=resolved,
         model=model or os.getenv("INTENTGUARD_LLM_MODEL"),
-        timeout=float(os.getenv("INTENTGUARD_LLM_TIMEOUT_SECONDS", "30")),
-        max_retries=int(os.getenv("INTENTGUARD_LLM_MAX_RETRIES", "2")),
+        timeout=float(os.getenv("INTENTGUARD_LLM_TIMEOUT_SECONDS", "15")),
+        max_retries=int(os.getenv("INTENTGUARD_LLM_MAX_RETRIES", "0")),
         max_tool_calls=int(os.getenv("INTENTGUARD_LLM_MAX_TOOL_CALLS", "1")),
         temperature=float(os.getenv("INTENTGUARD_LLM_TEMPERATURE", "0")),
     )
@@ -910,6 +927,7 @@ class GovernedAgent:
         agent_id: str,
         now: datetime | None = None,
         submitted_by: str | None = None,
+        trusted_claim: RefundClaim | None = None,
     ) -> AgentTurn:
         """Handle one customer message end to end."""
 
@@ -931,11 +949,14 @@ class GovernedAgent:
             # Nothing is proposed, so nothing is authorized. Surface the reason
             # instead of crashing the conversation.
             trace = getattr(self.planner, "last_trace", None)
+            customer_message = {
+                "connectivity": "I can’t reach the refund assistant right now. Your request has not been submitted; please try again shortly.",
+                "provider": "The refund assistant is temporarily unavailable. No refund was proposed; please try again shortly.",
+                "provider_response": "I couldn’t read the assistant’s response safely, so I have not submitted a refund. Please try again.",
+                "invalid_output": "I couldn’t safely turn that into a valid refund request, so nothing was submitted. Please confirm the order and request details.",
+            }.get(exc.category, "I couldn’t safely process that request. Nothing was submitted; please try again.")
             turn = AgentTurn(
-                reply=(
-                    "I could not reach the language model, so I have not "
-                    f"proposed anything. {exc}"
-                ),
+                reply=customer_message,
                 error=str(exc),
                 trace=trace,
             )
@@ -947,6 +968,22 @@ class GovernedAgent:
         if proposal is None:
             turn = AgentTurn(reply=self._no_action_reply(intents), trace=trace)
         else:
+            # Customer/order context is collected and verified outside the
+            # model. Its claim fields and evidence citations are never trusted.
+            if trusted_claim is not None:
+                proposal = ProposedAction(
+                    intent_id=proposal.intent_id,
+                    action=proposal.action,
+                    amount=proposal.amount,
+                    currency=proposal.currency,
+                    rationale=proposal.rationale,
+                    attributes=proposal.attributes,
+                    risk_score=max(
+                        proposal.risk_score,
+                        100 if "photo" in trusted_claim.evidence else 0,
+                    ),
+                    claim=trusted_claim,
+                )
             turn = self._authorize(
                 proposal,
                 customer_id=customer_id,

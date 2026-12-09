@@ -86,3 +86,8 @@
 }
 .control:hover:not(:disabled) { border-color: var(--stop-line); color: var(--stop); }
 .control:disabled { opacity: 0.45; }
+.agent { border-radius: 2px; background: transparent; }
+.state { border-radius: 2px; }
+.track,
+.bar { border-radius: 0; }
+.control { border-radius: 2px; }

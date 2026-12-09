@@ -6,9 +6,30 @@
 > agents with signed customer intent, dynamic budget reservations, human
 > approval, short-lived execution leases, and tamper-evident audit logs.
 
+**The product slice in this prototype:** a support agent proposes a refund; the
+operator sees the customer claim and cited evidence; IntentGuard checks the
+proposal; and a separate connector records an allowed refund in a simulated
+rail. The demo rail moves no money.
+
 ![IntentGuard routes agent actions to allow, review, or deny outcomes](prototype/public/og.png)
 
 ## Two-minute overview
+
+```text
+Complaint → agent proposal → policy decision → signed order-bound lease
+          → simulated refund connector → audit record
+```
+
+An `ALLOW` authorizes one exact action. Only the protected connector can record
+the simulated refund, and its lease is bound to the order reference, amount,
+action, and reservation. The demo rail also blocks a second refund for the same
+order, even under a new request ID. Missing claim context, policy violations, stale leases,
+tampering, or a fleet stop prevent execution. A simulated refund is not proof
+of a real payment or merchant-side refund.
+
+The complete claim-to-connector demonstration starts with
+[`./scripts/start-demo.sh`](docs/demo-script.md); see the [operator demo](docs/demo-script.md)
+for the short walkthrough and its limits.
 
 IntentGuard is a real-time control plane that evaluates every action proposed by
 an autonomous financial agent before that action reaches a payment, servicing,
@@ -31,7 +52,8 @@ flowchart LR
     D -->|Review| H[Human approval]
     D -->|Allow| E[Signed execution lease]
     H --> E
-    E --> X[Protected connector]
+    E --> X[Protected action connector]
+    X --> R[Simulated refund rail]
     X --> B
     G -.-> A[Tamper-evident audit and telemetry]
     X -.-> A
@@ -72,9 +94,9 @@ IntentGuard answers the stronger question:
 > Is this exact action allowed for this agent, customer intent, budget, risk
 > level, and point in time?
 
-For example, a travel agent may be allowed to book flights, but a request to
-purchase a non-refundable INR 31,000 ticket must still be blocked when the
-customer authorized only refundable tickets below INR 18,000.
+For example, a support agent may be allowed to handle routine refunds, but a
+₹4,200 refund must still be blocked when that agent's limit is ₹500—even when
+the model proposes it confidently.
 
 ## Current milestone
 
@@ -161,18 +183,22 @@ revoke an old key through `POST /v1/intent-keys/{key_id}/revoke`. PostgreSQL
 stores keys and consumed nonces when durable mode is enabled. Run
 `python examples/sign_intent_passport.py` for a fully offline signing example.
 
-## Protected booking connector
+## Protected execution connector
 
 Allowed authorizations include an Ed25519-signed execution capability binding
 the lease, request, reservation, agent, action, amount, currency, fleet epoch,
-time window, issuer, audience, and key ID. The standalone connector verifies it
-locally, rechecks fleet state, enforces idempotency, and only then contacts its
-provider and commits the reservation.
+time window, issuer, audience, and key ID. The standalone action connector
+verifies booking leases locally, rechecks fleet state, enforces idempotency, and
+only then contacts its provider and commits the reservation. For the refund
+desk, it also checks that the lease binds the exact order reference, records a
+deterministic simulated refund, and commits the reservation through the
+authenticated gateway. It does not call an external refund provider or move
+money. See the [90-second refund demo](docs/demo-script.md).
 
 Start it with `intentguard-booking-connector` (port 8100 by default). Direct
 requests without a signed lease receive `401`; tampering and stale leases are
-refused; identical retries return the cached provider response; and provider
-timeouts or failures release the budget hold.
+refused; identical retries return a cached response; and the refund demo rail
+refuses a second refund for the same order even under a new request ID.
 
 ## Versioned policy-as-code
 

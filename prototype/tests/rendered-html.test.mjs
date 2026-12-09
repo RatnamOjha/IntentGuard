@@ -22,46 +22,24 @@ async function render() {
   );
 }
 
-test("server-renders the IntentGuard console", async () => {
+test("server-renders the IntentGuard governed storefront", async () => {
   const response = await render();
   assert.equal(response.status, 200);
   assert.match(response.headers.get("content-type") ?? "", /^text\/html\b/i);
 
   const html = await response.text();
-  assert.match(html, /<title>IntentGuard \| Financial Agent Governance<\/title>/i);
+  assert.match(html, /<title>IntentGuard \| Governed Shopping<\/title>/i);
 
-  // The console is a refund desk: a queue, the case being looked at, and the
-  // decision. It opens on a case rather than on an empty state.
-  assert.match(html, /Refund desk/i);
-  assert.match(html, /File a complaint/i);
-  assert.match(html, /Queue/);
-
-  // A case in the queue shows who filed it, what it is worth, and whether
-  // anything was attached -- enough to triage without opening it.
-  assert.match(html, /ORD-88213/);
-  assert.match(html, /R\. Mehta/);
-  assert.match(html, /Arrived damaged/);
-  assert.match(html, /attached/);
-
-  // The evidence and the complaint are the point of the case view, and the
-  // complaint must be labelled as the customer's own unverified words.
-  assert.match(html, /Evidence filed/i);
-  assert.match(html, /Customer.{1,8}s words/i);
-  assert.match(html, /unverified/i);
-  assert.match(html, /dinner set arrived/);
-
-  // The agent proposes; the engine decides. Both halves must be on screen.
-  assert.match(html, /The agent proposes/i);
-  assert.match(html, /Put it through IntentGuard/i);
-  assert.match(html, /Decision/);
-
-  assert.match(html, /Emergency stop/);
-  assert.match(html, /Every decision, in order/);
-
-  // Marketing panels that diluted the product demo are gone for good.
-  assert.doesNotMatch(html, /Production roadmap/i);
-  assert.doesNotMatch(html, /Implementation truth/i);
-  assert.doesNotMatch(html, /Measured evaluation evidence/i);
+  assert.match(html, /Shop/);
+  assert.match(html, /Cart/);
+  assert.match(html, /Orders/);
+  assert.match(html, /Help/);
+  assert.match(html, /Find the thing/i);
+  assert.match(html, /Ask IntentGuard/);
+  assert.match(html, /A navy kurta under ₹2,000 that I can return/i);
+  assert.match(html, /CONTROLLED DEMO CATALOGUE · NO PURCHASES YET/i);
+  assert.match(html, /Illustrative demo photography/i);
+  assert.match(html, /Operator/);
 
   assert.doesNotMatch(html, /Your site is taking shape/);
   assert.doesNotMatch(html, /react-loading-skeleton/);

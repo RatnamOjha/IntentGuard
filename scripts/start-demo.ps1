@@ -126,7 +126,7 @@ $ConnectorProcess = Start-Process -FilePath $VenvPython `
     -PassThru
 
 Write-Host "IntentGuard API: http://127.0.0.1:8000"
-Write-Host "Protected booking connector: http://127.0.0.1:8100"
+Write-Host "Protected action connector: http://127.0.0.1:8100"
 Write-Host "IntentGuard console will use port 3000 or the next available port."
 
 Push-Location $FrontendDir

@@ -657,7 +657,34 @@ class PlannerFailureTest(unittest.TestCase):
         self.assertIsNone(turn.proposal)
         self.assertIsNone(turn.result)
         self.assertIsNotNone(turn.error)
-        self.assertIn("401", turn.reply)
+        self.assertIn("temporarily unavailable", turn.reply)
+        self.assertNotIn("401", turn.reply)
+
+    def test_invalid_amount_is_not_reported_as_a_connectivity_failure(self) -> None:
+        planner = self._planner(
+            httpx.Response(
+                200,
+                json={"choices": [{"message": {"tool_calls": [{"function": {
+                    "name": "propose_action",
+                    "arguments": json.dumps({
+                        "intent_id": "intent-flight", "action": "book_flight",
+                        "amount": "0", "rationale": "unsupported amount",
+                    }),
+                }}]}}]},
+            )
+        )
+        agent = GovernedAgent(self.engine, planner=planner)
+
+        turn = agent.send(
+            "book a flight", customer_id="alice", agent_id=AGENT_ID, now=self.now
+        )
+
+        self.assertIsNone(turn.proposal)
+        self.assertIsNone(turn.result)
+        self.assertIn("couldn’t safely turn that", turn.reply)
+        self.assertNotIn("reach the language model", turn.reply)
+        self.assertEqual("rejected", turn.trace.status)
+        self.assertIn("amount:greater_than", turn.trace.error)
         # Nothing reserved, nothing spent.
         self.assertEqual(
             [],
@@ -687,7 +714,7 @@ class PlannerSelectionTest(unittest.TestCase):
         self.assertIsInstance(planner, ChatCompletionsPlanner)
         self.assertEqual("groq", planner.provider.name)
         self.assertEqual("https://api.groq.com/openai/v1", planner.base_url)
-        self.assertEqual("openai/gpt-oss-120b", planner.model)
+        self.assertEqual("openai/gpt-oss-20b", planner.model)
 
     def test_an_explicit_provider_overrides_the_key_prefix(self) -> None:
         planner = build_planner(api_key="gsk_test", provider="xai")

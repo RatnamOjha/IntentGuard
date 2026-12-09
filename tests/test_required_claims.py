@@ -267,7 +267,7 @@ class RequiredClaimTest(unittest.TestCase):
                 self.assertIsNone(body["lease"])
                 self.assertIsNone(body["reservation"])
 
-    def test_http_chat_transports_the_same_claim_as_direct_authorization(self) -> None:
+    def test_http_chat_asks_for_order_context_before_authorizing(self) -> None:
         app = create_app(self.engine, authenticator=test_authenticator())
         app.state.agent = GovernedAgent(
             self.engine,
@@ -289,10 +289,10 @@ class RequiredClaimTest(unittest.TestCase):
                 },
             )
             self.assertEqual(200, response.status_code)
-            self.assertEqual("deny", response.json()["decision"])
-            self.assertEqual(
-                "ORD-42", response.json()["proposal"]["claim"]["order_reference"]
-            )
+            self.assertEqual("awaiting_information", response.json()["status"])
+            self.assertIsNone(response.json()["decision"])
+            self.assertIsNone(response.json()["proposal"])
+            self.assertIn("order ID", response.json()["reply"])
 
 
 @unittest.skipUnless(OPA, "OPA CLI is unavailable")

@@ -223,3 +223,32 @@
   color: var(--ink-soft);
 }
 .remedyCap strong { font-weight: 700; color: var(--ink); }
+.card {
+  padding: 18px 0 6px;
+  border: 0;
+  border-top: 2px solid var(--line-firm);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.stop,
+.pass,
+.hold { border-top-color: var(--line-firm); background: transparent; }
+.stop { border-top-color: var(--stop); }
+.pass { border-top-color: var(--pass); }
+.hold { border-top-color: #8e661a; }
+.verdict { font-family: var(--display); font-size: 1.65rem; font-weight: 450; }
+.rule { border: 0; border-left: 2px solid var(--line-firm); border-radius: 0; background: var(--paper-raised, #fffdfa); }
+.remedy,
+.remedyOk { border-radius: 2px; }
+.empty {
+  min-height: 0;
+  align-items: flex-start;
+  padding: 12px 0 4px;
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  text-align: left;
+}
+.emptyTitle { margin-bottom: 2px; font-size: 0.8125rem; font-weight: 500; }
+.emptyBody { font-size: 0.75rem; }

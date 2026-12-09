@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   type ActionPayload,
@@ -8,17 +8,21 @@ import {
   type ApiApproval,
   type ApiAuditEvent,
   type ApiAuditStatus,
+  type ApiEvidenceArtifact,
+  type ApiRefundPolicy,
   type ApiAuthorization,
   ApiError,
   authorizeAction,
   bootstrapDemo,
-  commitAuthorization,
+  executeRefund,
   getAgents,
   getApprovals,
   getAuditEvents,
   getAuditStatus,
   getFleetStatus,
+  getRefundPolicy,
   resetDemo,
+  releaseAuthorization,
   resolveApproval,
   sendAgentMessage,
   setAgentRevocation,
@@ -35,10 +39,12 @@ import {
   type CaseRecord,
 } from "./lib/cases";
 import { AgentRoster } from "./components/AgentRoster";
+import { ShopWorkspace, type ShopperTab } from "./components/ShopWorkspace";
 import { DecisionFeed, type FeedRow } from "./components/DecisionFeed";
 import { Panel } from "./components/Panel";
 import { Verdict, type VerdictData, type VerdictOutcome } from "./components/Verdict";
 import styles from "./page.module.css";
+import { PublicDemo } from "./PublicDemo";
 
 function outcomeOf(decision: string): VerdictOutcome {
   if (decision === "allow") return "Allowed";
@@ -106,6 +112,13 @@ function toFeedRow(event: ApiAuditEvent, names: Record<string, string>): FeedRow
       return { ...base, action: "Connector rejected lease", decision: "Blocked", reason: "lease invalid" };
     case "connector.execution.succeeded":
       return { ...base, action: "Connector executed", decision: "Allowed", reason: "lease valid" };
+    case "connector.refund.succeeded":
+      return {
+        ...base,
+        action: "Demo refund recorded",
+        decision: "Allowed",
+        reason: `${String(payload.order_reference)} · simulated rail; no payment made`,
+      };
     case "policy.updated":
       return {
         ...base,
@@ -119,6 +132,11 @@ function toFeedRow(event: ApiAuditEvent, names: Record<string, string>): FeedRow
 }
 
 export default function Console() {
+  if (process.env.NEXT_PUBLIC_PUBLIC_DEMO === "true") return <PublicDemo />;
+  return <ConsoleApp />;
+}
+
+function ConsoleApp() {
   const [agents, setAgents] = useState<ApiAgent[]>([]);
   const [approvals, setApprovals] = useState<ApiApproval[]>([]);
   const [feed, setFeed] = useState<FeedRow[]>([]);
@@ -127,6 +145,7 @@ export default function Console() {
   // not equivalent, so a chain that verifies does not by itself say what was
   // enforced. Read from the record rather than inferred.
   const [evaluator, setEvaluator] = useState<string | null>(null);
+  const [refundPolicy, setRefundPolicy] = useState<ApiRefundPolicy | null>(null);
   const [fleetStopped, setFleetStopped] = useState(false);
   const [verdict, setVerdict] = useState<VerdictData | null>(null);
   const [busy, setBusy] = useState(false);
@@ -137,29 +156,53 @@ export default function Console() {
   const [chat, setChat] = useState<ChatLine[]>([]);
   const [planner, setPlanner] = useState<string | null>(null);
   const [talking, setTalking] = useState(false);
-  const [mode, setMode] = useState<"desk" | "file">("desk");
+  const [mode, setMode] = useState<"desk" | "file">("file");
+  const [activeNav, setActiveNav] = useState<"shop" | "cart" | "orders" | "help" | "operator">("shop");
+  const [operatorSection, setOperatorSection] = useState<"cases" | "rules" | "ledger">("cases");
+  const [queueOpen, setQueueOpen] = useState(false);
+  const [complaintOpen, setComplaintOpen] = useState(false);
+  const [instrumentOpen, setInstrumentOpen] = useState(false);
+  const instrumentRef = useRef<HTMLDetailsElement>(null);
   const [cases, setCases] = useState<CaseRecord[]>(SEEDED_CASES);
   const [openCaseId, setOpenCaseId] = useState<string>(SEEDED_CASES[0].id);
   // One verdict per case, so moving between cases does not lose the decision
   // that was already taken on each.
   const [verdicts, setVerdicts] = useState<Record<string, VerdictData>>({});
+  const [approvalCases, setApprovalCases] = useState<Record<string, CaseRecord>>({});
 
   const pending = approvals.filter((approval) => approval.status === "pending");
   const openCase = cases.find((record) => record.id === openCaseId) ?? null;
+  const blockedCount = feed.filter((row) => row.decision === "Blocked").length;
+
+  function openInstrument(targetId: string) {
+    setActiveNav("operator");
+    setOperatorSection(targetId === "ledger-section" ? "ledger" : "rules");
+    setMode("desk");
+    setQueueOpen(false);
+    setInstrumentOpen(true);
+    window.setTimeout(() => {
+      document.getElementById(targetId)?.scrollIntoView({
+        behavior: "smooth",
+        block: "start",
+      });
+    }, 80);
+  }
 
   const refresh = useCallback(async () => {
-    const [nextAgents, fleet, nextApprovals, events, status] = await Promise.all([
+    const [nextAgents, fleet, nextApprovals, events, status, policy] = await Promise.all([
       getAgents(),
       getFleetStatus(),
       getApprovals(),
       getAuditEvents(),
       getAuditStatus(),
+      getRefundPolicy(),
     ]);
     const names = Object.fromEntries(nextAgents.map((a) => [a.agent_id, a.name]));
     setAgents(nextAgents);
     setFleetStopped(fleet.stopped);
     setApprovals(nextApprovals);
     setAudit(status);
+    setRefundPolicy(policy);
     setFeed(
       events
         .map((event) => toFeedRow(event, names))
@@ -205,6 +248,7 @@ export default function Console() {
    *  travels with it, and policy decides which remedy may actually be
    *  honoured and up to how much. */
   async function runCase(record: CaseRecord) {
+    if (verdicts[record.id]) return;
     const payload: ActionPayload = {
       request_id: `req_${record.id}_${Date.now()}`,
       agent_id: record.agentId,
@@ -230,8 +274,24 @@ export default function Console() {
     const startedAt = performance.now();
     try {
       const authorization = await authorizeAction(payload);
+      let execution: Awaited<ReturnType<typeof executeRefund>> | null = null;
       if (authorization.decision.decision === "allow") {
-        await commitAuthorization(authorization);
+        try {
+          execution = await executeRefund(authorization, {
+            agentId: record.agentId,
+            customerId: "demo-customer",
+            action: record.proposedAction,
+            orderReference: record.orderReference,
+          });
+        } catch (error) {
+          await releaseAuthorization(authorization).catch(() => undefined);
+          throw error;
+        }
+      } else if (authorization.decision.decision === "review") {
+        setApprovalCases((current) => ({
+          ...current,
+          [authorization.decision.request_id]: record,
+        }));
       }
       setVerdicts((current) => ({
         ...current,
@@ -245,6 +305,7 @@ export default function Console() {
           remainingBudget: Number(authorization.decision.remaining_daily_budget),
           leaseId: authorization.lease?.lease_id ?? null,
           remedy: authorization.decision.remedy,
+          execution,
         },
       }));
       await refresh();
@@ -261,7 +322,7 @@ export default function Console() {
 
   /** One conversational turn. The agent proposes; the engine decides, and its
    *  decision lands in the same verdict card the scenarios use. */
-  async function talk(message: string) {
+  async function talk(message: string, evidence: ApiEvidenceArtifact[] = []) {
     const stamp = Date.now();
     setChat((current) => [
       ...current,
@@ -270,7 +331,7 @@ export default function Console() {
     setTalking(true);
     const startedAt = performance.now();
     try {
-      const turn = await sendAgentMessage("agt_refund_01", message);
+      const turn = await sendAgentMessage("agt_refund_01", message, evidence);
       setPlanner(turn.planner);
       setChat((current) => [
         ...current,
@@ -279,6 +340,7 @@ export default function Console() {
           from: "agent",
           text: turn.reply,
           decision: turn.decision,
+          status: turn.status,
         },
       ]);
       // Only a proposal that reached the engine has a decision to show.
@@ -295,6 +357,7 @@ export default function Console() {
           ),
           leaseId: turn.authorization.lease?.lease_id ?? null,
           remedy: turn.authorization.decision.remedy,
+          execution: null,
         });
       }
       await refresh();
@@ -369,10 +432,48 @@ export default function Console() {
     try {
       const result = await resolveApproval(requestId, approved);
       if (approved && "decision" in result) {
-        await commitAuthorization(result as ApiAuthorization);
+        const record = approvalCases[requestId];
+        if (record) {
+          const authorization = result as ApiAuthorization;
+          try {
+            const execution = await executeRefund(authorization, {
+              agentId: record.agentId,
+              customerId: "demo-customer",
+              action: record.proposedAction,
+              orderReference: record.orderReference,
+            });
+            setVerdicts((current) => ({
+              ...current,
+              [record.id]: {
+                outcome: "Allowed",
+                agentName: agentNameFor(record.agentId),
+                action: record.proposedAction,
+                amount: record.proposedAmount,
+                findings: authorization.decision.findings,
+                latencyMs: 0,
+                remainingBudget: Number(authorization.decision.remaining_daily_budget),
+                leaseId: authorization.lease?.lease_id ?? null,
+                remedy: authorization.decision.remedy,
+                execution,
+              },
+            }));
+            setNotice("The reviewed refund was recorded by the demo rail; no external payment was made.");
+          } catch (error) {
+            await releaseAuthorization(authorization).catch(() => undefined);
+            throw error;
+          }
+        } else {
+          await releaseAuthorization(result as ApiAuthorization);
+          setNotice("Approved, but no refund case is attached. No refund was executed.");
+        }
       }
+      setApprovalCases((current) => {
+        const next = { ...current };
+        delete next[requestId];
+        return next;
+      });
       await refresh();
-      setNotice(approved ? "Approved, and a bounded lease was issued." : "Rejected.");
+      if (!approved) setNotice("Rejected. No refund was executed.");
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Approval failed.");
     } finally {
@@ -398,16 +499,38 @@ export default function Console() {
     <div className={styles.page}>
       <header className={styles.bar}>
         <div className={styles.brand}>
-          <span className={styles.mark} aria-hidden="true">IG</span>
+          <span className={styles.brandMark} aria-hidden="true">
+            <i /><i /><i /><i />
+          </span>
           <div>
             <strong>IntentGuard</strong>
             <span className={styles.tagline}>
-              Authorization for AI agents that spend money
+              <span className={link === "live" ? styles.statusDot : styles.statusOffDot} />
+              {link === "live" ? "Connected" : link === "expired" ? "Reconnect" : "Connecting"}
             </span>
           </div>
         </div>
+        <nav className={styles.nav} aria-label="Workspace">
+          {(["shop", "cart", "orders", "help"] as const).map((item) => (
+            <button
+              aria-current={activeNav === item ? "page" : undefined}
+              className={activeNav === item ? styles.navActive : styles.navItem}
+              key={item}
+              onClick={() => {
+                setActiveNav(item);
+                setQueueOpen(false);
+              }}
+              type="button"
+            >
+              {item === "shop" ? "Shop" : item === "cart" ? "Cart" : item === "orders" ? "Orders" : "Help"}
+            </button>
+          ))}
+        </nav>
         <div className={styles.barRight}>
-          <span
+          {activeNav === "operator" ? <span className={styles.blockedPill}>
+            <span aria-hidden="true">◉</span> {blockedCount} blocked
+          </span> : null}
+          {activeNav === "operator" ? <span
             className={
               link !== "live"
                 ? `${styles.status} ${styles.statusOff}`
@@ -426,8 +549,8 @@ export default function Console() {
                   : fleetStopped
                     ? "Fleet stopped"
                     : "Fleet running"}
-          </span>
-          <button
+          </span> : null}
+          {activeNav === "operator" ? <button
             className={fleetStopped ? styles.resume : styles.stop}
             disabled={busy || link !== "live"}
             onClick={() => void (async () => {
@@ -442,42 +565,37 @@ export default function Console() {
             type="button"
           >
             {fleetStopped ? "Resume fleet" : "Emergency stop"}
-          </button>
-        </div>
-        <div className={styles.modes} role="tablist" aria-label="View">
+          </button> : null}
           <button
-            aria-selected={mode === "desk"}
-            className={mode === "desk" ? styles.modeOn : styles.mode}
-            onClick={() => setMode("desk")}
-            role="tab"
+            className={styles.operatorLink}
+            aria-current={activeNav === "operator" ? "page" : undefined}
+            onClick={() => {
+              setActiveNav("operator");
+              setOperatorSection("cases");
+              setMode("desk");
+              setQueueOpen(true);
+            }}
             type="button"
-          >
-            Refund desk
-          </button>
-          <button
-            aria-selected={mode === "file"}
-            className={mode === "file" ? styles.modeOn : styles.mode}
-            onClick={() => setMode("file")}
-            role="tab"
-            type="button"
-          >
-            File a complaint
-          </button>
+          >Operator</button>
         </div>
-        <button
+        {activeNav === "operator" ? <button
           className={styles.resetTop}
           disabled={busy || talking}
           onClick={() => {
             setChat([]);
             setVerdicts({});
+            setApprovalCases({});
             setCases(SEEDED_CASES);
             setOpenCaseId(SEEDED_CASES[0].id);
+            setMode("file");
+            setQueueOpen(false);
+            setComplaintOpen(false);
             void reset();
           }}
           type="button"
         >
           Reset demo
-        </button>
+        </button> : null}
       </header>
 
       {notice ? (
@@ -486,13 +604,29 @@ export default function Console() {
           <button onClick={() => setNotice("")} type="button" aria-label="Dismiss">×</button>
         </div>
       ) : null}
-      {mode === "file" ? (
+      {activeNav === "operator" && queueOpen ? (
+        <button
+          aria-label="Close case queue"
+          className={styles.backdrop}
+          onClick={() => setQueueOpen(false)}
+          type="button"
+        />
+      ) : null}
+      {activeNav === "shop" || activeNav === "cart" || activeNav === "orders" ? (
+        <ShopWorkspace
+          tab={activeNav as ShopperTab}
+          onRefund={(orderId) => {
+            setActiveNav("help");
+            void talk(`I need a refund for ${orderId}`);
+          }}
+        />
+      ) : activeNav === "help" ? (
         <main className={styles.lane}>
           <AgentChat
             busy={talking}
             disabled={link !== "live"}
             lines={chat}
-            onSend={(message) => void talk(message)}
+            onSend={(message, evidence) => void talk(message, evidence)}
             planner={planner}
           />
           {verdict || talking ? (
@@ -502,24 +636,45 @@ export default function Console() {
               onAmend={(patch, label) => void amend(patch, label)}
             />
           ) : null}
-          <ComplaintForm
-            busy={busy}
-            onFiled={(record) => {
-              setCases((current) => [record, ...current]);
-              setOpenCaseId(record.id);
-              setMode("desk");
-              setNotice(
-                "Filed. It is now in the queue with the evidence attached.",
-              );
-            }}
-          />
+          <details
+            className={styles.complaintDetails}
+            open={complaintOpen}
+            onToggle={(event) => setComplaintOpen(event.currentTarget.open)}
+          >
+            <summary>File a complaint with evidence</summary>
+            <ComplaintForm
+              busy={busy}
+              onFiled={(record) => {
+                setCases((current) => [record, ...current]);
+                setOpenCaseId(record.id);
+                setMode("desk");
+                setComplaintOpen(false);
+                setNotice("Filed. It is now in the queue with the evidence attached.");
+              }}
+            />
+          </details>
         </main>
       ) : (
         <main className={styles.desk}>
-          <aside className={styles.queue}>
-            <h2 className={styles.railHead}>
-              Queue <span>{cases.length}</span>
-            </h2>
+          <aside
+            aria-label="Refund case queue"
+            className={queueOpen ? `${styles.queue} ${styles.queueOpen}` : styles.queue}
+            hidden={!queueOpen}
+            id="refund-queue"
+          >
+            <div className={styles.queueHead}>
+              <h2 className={styles.railHead}>
+                Your cases <span>{cases.length}</span>
+              </h2>
+              <button
+                aria-label="Close case queue"
+                className={styles.queueClose}
+                onClick={() => setQueueOpen(false)}
+                type="button"
+              >
+                Close
+              </button>
+            </div>
             <ul className={styles.caseList}>
               {cases.map((record) => {
                 const settled = verdicts[record.id];
@@ -531,7 +686,10 @@ export default function Console() {
                           ? `${styles.caseRow} ${styles.caseRowOpen}`
                           : styles.caseRow
                       }
-                      onClick={() => setOpenCaseId(record.id)}
+                      onClick={() => {
+                        setOpenCaseId(record.id);
+                        setQueueOpen(false);
+                      }}
                       type="button"
                     >
                       <span className={styles.caseTop}>
@@ -553,18 +711,26 @@ export default function Console() {
                         {settled ? (
                           <span
                             className={
-                              settled.outcome === "Allowed"
+                              settled.execution?.status === "reconciliation_required"
+                                ? `${styles.caseTag} ${styles.tagHold}`
+                                : settled.outcome === "Allowed"
                                 ? `${styles.caseTag} ${styles.tagOk}`
                                 : settled.outcome === "Review"
                                   ? `${styles.caseTag} ${styles.tagHold}`
                                   : `${styles.caseTag} ${styles.tagStop}`
                             }
                           >
-                            {settled.outcome === "Blocked"
+                            {settled.execution?.status === "reconciliation_required"
+                              ? "Reconcile"
+                              : settled.execution?.status === "duplicate"
+                                ? "Already handled"
+                              : settled.outcome === "Blocked"
                               ? "Refused"
                               : settled.outcome === "Review"
                                 ? "Review"
-                                : "Allowed"}
+                                : settled.execution
+                                  ? "Recorded"
+                                  : "Authorized"}
                           </span>
                         ) : (
                           <span className={styles.caseTag}>open</span>
@@ -578,7 +744,8 @@ export default function Console() {
           </aside>
 
           {openCase ? (
-            <section className={styles.caseView}>
+          <section className={styles.caseView}>
+            <div className={styles.caseEyebrow}>Refund request</div>
               <header className={styles.caseHead}>
                 <div>
                   <h2 className={styles.caseTitle}>
@@ -640,13 +807,20 @@ export default function Console() {
 
             <button
               className={styles.runCase}
-              disabled={busy || !openCase || link !== "live"}
+              disabled={busy || !openCase || link !== "live" || Boolean(openCase && verdicts[openCase.id])}
               onClick={() => openCase && void runCase(openCase)}
               type="button"
             >
-              {busy ? "Evaluating…" : "Put it through IntentGuard"}
+              {busy
+                ? "Checking refund…"
+                : openCase && verdicts[openCase.id]
+                  ? "Decision recorded"
+                  : "Check and record demo refund"}
               <span aria-hidden="true"> →</span>
             </button>
+            <p className={styles.demoNote}>
+              Demo rail only. No payment will be made.
+            </p>
 
             <Verdict
               busy={busy}
@@ -657,17 +831,52 @@ export default function Console() {
         </main>
       )}
 
-      <section className={styles.below}>
-        <Panel
-          title="The agents"
-          hint="Limits live in policy, not in the prompt. An agent cannot read or change them."
-        >
-          <AgentRoster
-            agents={agents}
-            busy={busy}
-            onToggle={(id, revoke) => void toggleAgent(id, revoke)}
-          />
-        </Panel>
+      {activeNav === "operator" ? <nav className={styles.operatorSubnav} aria-label="Operator workspace">
+        <button aria-current={operatorSection === "cases" ? "page" : undefined} onClick={() => { setOperatorSection("cases"); setQueueOpen(true); }} type="button">Cases <span>{cases.length}</span></button>
+        <button aria-current={operatorSection === "rules" ? "page" : undefined} onClick={() => openInstrument("rules-section")} type="button">Rules</button>
+        <button aria-current={operatorSection === "ledger" ? "page" : undefined} onClick={() => openInstrument("ledger-section")} type="button">Ledger</button>
+      </nav> : null}
+      {activeNav === "operator" ? <details
+        className={styles.instrument}
+        open={instrumentOpen}
+        onToggle={(event) => setInstrumentOpen(event.currentTarget.open)}
+        ref={instrumentRef}
+      >
+        <summary className={styles.instrumentSummary}>
+          <span className={styles.instrumentMark} aria-hidden="true">＋</span>
+          <span className={styles.instrumentCopy}>
+            <strong>Rules and activity</strong>
+            <small>Agent limits, pending reviews and the decision ledger</small>
+          </span>
+          <span className={styles.instrumentOpen}>Inspect</span>
+        </summary>
+        <section className={styles.below}>
+        <div id="rules-section" className={styles.instrumentTarget}>
+          {refundPolicy ? (
+            <div className={styles.policyProvenance}>
+              <strong>Active refund policy · {refundPolicy.version}</strong>
+              <span>Enforced by {refundPolicy.evaluator === "opa_rego" ? "OPA / Rego" : "the built-in policy engine"} · source: {refundPolicy.source_path}</span>
+              {refundPolicy.source ? (
+                <details>
+                  <summary>Read the active policy source</summary>
+                  <pre>{refundPolicy.source}</pre>
+                </details>
+              ) : (
+                <span>Agent and customer limits below are read from the live backend state.</span>
+              )}
+            </div>
+          ) : null}
+          <Panel
+            title="The agents"
+            hint="Limits live in policy, not in the prompt. An agent cannot read or change them."
+          >
+            <AgentRoster
+              agents={agents}
+              busy={busy}
+              onToggle={(id, revoke) => void toggleAgent(id, revoke)}
+            />
+          </Panel>
+        </div>
 
         {pending.length > 0 ? (
           <Panel
@@ -702,23 +911,26 @@ export default function Console() {
           </Panel>
         ) : null}
 
-        <Panel
-          title="Every decision, in order"
-          hint="Append-only and hash-chained. Editing or deleting any entry breaks verification."
-          action={
-            audit ? (
-              <span className={audit.verified ? styles.chainOk : styles.chainBad}>
-                {audit.verified ? "Chain verified" : "Chain broken"} · {audit.event_count} events
-                {evaluator
-                  ? ` · decided by ${evaluator === "opa_rego" ? "Rego" : "built-in"}`
-                  : ""}
-              </span>
-            ) : null
-          }
-        >
-          <DecisionFeed rows={feed} />
-        </Panel>
-      </section>
+        <div id="ledger-section" className={styles.instrumentTarget}>
+          <Panel
+            title="Every decision, in order"
+            hint="Append-only and hash-chained. Editing or deleting any entry breaks verification."
+            action={
+              audit ? (
+                <span className={audit.verified ? styles.chainOk : styles.chainBad}>
+                  {audit.verified ? "Chain verified" : "Chain broken"} · {audit.event_count} events
+                  {evaluator
+                    ? ` · decided by ${evaluator === "opa_rego" ? "Rego" : "built-in"}`
+                    : ""}
+                </span>
+              ) : null
+            }
+          >
+            <DecisionFeed rows={feed} />
+          </Panel>
+        </div>
+        </section>
+      </details> : null}
     </div>
   );
 }

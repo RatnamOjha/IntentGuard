@@ -53,6 +53,17 @@ export type ApiAuthorization = {
   } | null;
 };
 
+export type ApiRefundResult = {
+  status: "refunded" | "duplicate" | "reconciliation_required";
+  request_id: string;
+  order_reference: string;
+  provider_reference: string;
+  amount: string;
+  currency: string;
+  message: string;
+  idempotent_replay: boolean;
+};
+
 export type ApiAgent = {
   agent_id: string;
   name: string;
@@ -145,12 +156,96 @@ export type ApiPolicyVersion = {
   based_on: string | null;
 };
 
+export type ApiRefundPolicy = {
+  evaluator: "opa_rego" | "builtin";
+  version: string;
+  source_path: string;
+  source: string | null;
+};
+
+export type ApiProduct = {
+  product_id: string;
+  name: string;
+  category: string;
+  color: string;
+  price: string;
+  currency: string;
+  sizes: string[];
+  available_sizes: string[];
+  return_days: number;
+  shipping_fee: string;
+  material: string;
+  description: string;
+  image: string;
+  catalogue_source: string;
+};
+
+export type ApiShopCart = {
+  version: number;
+  items: (ApiProduct & { size: string; quantity: number; line_total: string })[];
+  subtotal: string;
+  shipping: string;
+  total: string;
+  currency: string;
+};
+
+export type ApiShopApproval = {
+  approval_id: string;
+  status: "awaiting_confirmation";
+  cart_version: number;
+  expected_total: string;
+  spending_ceiling: string;
+  require_returnable: boolean;
+  expires_at: string;
+  message: string;
+  cryptographic_customer_signature: false;
+};
+
+export type ApiShopOrder = {
+  order_id: string;
+  status: "created";
+  payment_status: "succeeded";
+  payment_rail: "simulated";
+  payment_reference: string;
+  total: string;
+  currency: string;
+  created_at: string;
+  items: ApiShopCart["items"];
+  catalogue_source: string;
+};
+
+export type ApiShopCheckout = {
+  status: "order_created" | "pending_review" | "denied" | "payment_failed";
+  payment_status: "succeeded" | "not_started" | "failed";
+  payment_rail?: "simulated";
+  order: ApiShopOrder | null;
+  message: string;
+};
+
+export type ApiShopSearch = {
+  status: "results" | "no_match";
+  assistant_message: string;
+  conversation_id: string;
+  constraints: {
+    category: string | null;
+    color: string | null;
+    max_price: string | null;
+    returnable: boolean | null;
+    size: string | null;
+    preferences: string[];
+  };
+  products: ApiProduct[];
+  catalogue_source: string;
+};
+
 /** One turn of the governed conversation. The agent proposes; it never decides. */
 export type ApiAgentTurn = {
   reply: string;
   /** Which planner produced the proposal: "scripted", or "<provider>:<model>". */
   planner: string;
   decision: ApiDecision | null;
+  status: "awaiting_information" | "denied" | "pending_review" | "authorized" | "proposal_failed";
+  order_source: "demo_fixture" | null;
   blocked_reasons: string[];
   proposal: {
     intent_id: string;
@@ -219,7 +314,9 @@ export type ActionPayload = {
 export const DEMO_CUSTOMER_ID = "demo-customer";
 
 const API_BASE_URL =
-  process.env.NEXT_PUBLIC_INTENTGUARD_API_URL ?? "http://127.0.0.1:8000";
+  process.env.NEXT_PUBLIC_PUBLIC_DEMO === "true"
+    ? "/api/public-demo/backend"
+    : process.env.NEXT_PUBLIC_INTENTGUARD_API_URL ?? "http://127.0.0.1:8000";
 const ACCESS_TOKEN = process.env.NEXT_PUBLIC_INTENTGUARD_ACCESS_TOKEN;
 const AGENT_ACCESS_TOKEN =
   process.env.NEXT_PUBLIC_INTENTGUARD_AGENT_ACCESS_TOKEN ?? ACCESS_TOKEN;
@@ -266,13 +363,15 @@ async function apiRequest<T>(
   init?: RequestInit,
   accessToken = ACCESS_TOKEN,
 ): Promise<T> {
+  const publicDemo = process.env.NEXT_PUBLIC_PUBLIC_DEMO === "true";
   const response = await fetch(`${API_BASE_URL}${path}`, {
     ...init,
     headers: {
       "Content-Type": "application/json",
-      ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+      ...(!publicDemo && accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
       ...init?.headers,
     },
+    credentials: publicDemo ? "same-origin" : init?.credentials,
   });
 
   if (!response.ok) {
@@ -333,7 +432,12 @@ export async function uploadEvidence(
  *  or the blob is retained for the life of the document. */
 export async function fetchEvidenceObjectUrl(reference: string): Promise<string> {
   const response = await fetch(`${API_BASE_URL}/v1/evidence/${reference}`, {
-    headers: ACCESS_TOKEN ? { Authorization: `Bearer ${ACCESS_TOKEN}` } : {},
+    headers:
+      process.env.NEXT_PUBLIC_PUBLIC_DEMO !== "true" && ACCESS_TOKEN
+        ? { Authorization: `Bearer ${ACCESS_TOKEN}` }
+        : {},
+    credentials:
+      process.env.NEXT_PUBLIC_PUBLIC_DEMO === "true" ? "same-origin" : undefined,
   });
   if (!response.ok) {
     throw new ApiError(`Evidence ${reference} is unavailable.`, response.status);
@@ -438,18 +542,55 @@ export function authorizeAction(payload: ActionPayload) {
   );
 }
 
-export function commitAuthorization(authorization: ApiAuthorization) {
-  if (!authorization.reservation || !authorization.lease) {
-    throw new Error("The authorization did not include an execution lease.");
-  }
+export function releaseAuthorization(authorization: ApiAuthorization) {
+  if (!authorization.reservation) return Promise.resolve();
   return apiRequest(
-    `/v1/reservations/${authorization.reservation.reservation_id}/commit`,
-    {
-      method: "POST",
-      body: JSON.stringify({ lease_id: authorization.lease.lease_id }),
-    },
+    `/v1/reservations/${authorization.reservation.reservation_id}/release`,
+    { method: "POST", body: JSON.stringify({ reason: "refund_case_not_executable" }) },
     AGENT_ACCESS_TOKEN,
   );
+}
+
+export async function executeRefund(
+  authorization: ApiAuthorization,
+  input: {
+    agentId: string;
+    customerId: string;
+    action: string;
+    orderReference: string;
+  },
+): Promise<ApiRefundResult> {
+  if (!authorization.reservation || !authorization.lease) {
+    throw new Error("The authorization did not include a refund lease.");
+  }
+  const baseUrl = (
+    process.env.NEXT_PUBLIC_INTENTGUARD_CONNECTOR_URL ?? "http://127.0.0.1:8100"
+  ).replace(/\/$/, "");
+  const response = await fetch(`${baseUrl}/v1/refunds`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      request_id: authorization.decision.request_id,
+      reservation_id: authorization.reservation.reservation_id,
+      agent_id: input.agentId,
+      customer_id: input.customerId,
+      action: input.action,
+      order_reference: input.orderReference,
+      amount: authorization.lease.amount,
+      currency: authorization.lease.currency,
+      lease_token: authorization.lease.token,
+    }),
+  });
+  if (!response.ok) {
+    const body = (await response.json().catch(() => null)) as
+      | { detail?: string }
+      | null;
+    throw new ApiError(
+      body?.detail ?? "The protected refund connector refused the request.",
+      response.status,
+    );
+  }
+  return (await response.json()) as ApiRefundResult;
 }
 
 export function setAgentRevocation(agentId: string, revoked: boolean) {
@@ -511,7 +652,12 @@ export function resolveApproval(requestId: string, approved: boolean) {
 }
 
 /** Send one customer message to the governed agent. */
-export function sendAgentMessage(agentId: string, message: string) {
+export function sendAgentMessage(
+  agentId: string,
+  message: string,
+  evidence: ApiEvidenceArtifact[] = [],
+  submissionId = crypto.randomUUID(),
+) {
   return apiRequest<ApiAgentTurn>(
     "/v1/agent/message",
     {
@@ -520,6 +666,8 @@ export function sendAgentMessage(agentId: string, message: string) {
         customer_id: DEMO_CUSTOMER_ID,
         agent_id: agentId,
         message,
+        evidence,
+        submission_id: submissionId,
       }),
     },
     CUSTOMER_ACCESS_TOKEN,
@@ -528,4 +676,60 @@ export function sendAgentMessage(agentId: string, message: string) {
 
 export function getPolicyVersions() {
   return apiRequest<ApiPolicyVersion[]>("/v1/policies", undefined, OPERATOR_ACCESS_TOKEN);
+}
+
+export function getRefundPolicy() {
+  return apiRequest<ApiRefundPolicy>("/v1/refund-policy", undefined, OPERATOR_ACCESS_TOKEN);
+}
+
+export function getCatalogue() {
+  return apiRequest<ApiProduct[]>("/v1/catalogue");
+}
+
+export function searchShop(message: string, conversationId: string) {
+  return apiRequest<ApiShopSearch>("/v1/shop/chat", {
+    method: "POST",
+    body: JSON.stringify({ message, conversation_id: conversationId }),
+  });
+}
+
+export function getShopCart() {
+  return apiRequest<ApiShopCart>("/v1/shop/cart");
+}
+
+export function addShopCartItem(productId: string, size: string, quantity = 1) {
+  return apiRequest<ApiShopCart>("/v1/shop/cart/items", {
+    method: "POST",
+    body: JSON.stringify({ product_id: productId, size, quantity }),
+  });
+}
+
+export function removeShopCartItem(productId: string, size: string) {
+  return apiRequest<ApiShopCart>(
+    `/v1/shop/cart/items/${encodeURIComponent(productId)}/${encodeURIComponent(size)}`,
+    { method: "DELETE" },
+  );
+}
+
+export function approveShopCart(args: {
+  cart_version: number;
+  expected_total: string;
+  spending_ceiling: string;
+  require_returnable: boolean;
+}) {
+  return apiRequest<ApiShopApproval>("/v1/shop/approval", {
+    method: "POST",
+    body: JSON.stringify({ ...args, submission_id: crypto.randomUUID() }),
+  });
+}
+
+export function confirmShopCheckout(approvalId: string, cartVersion: number, expectedTotal: string) {
+  return apiRequest<ApiShopCheckout>("/v1/shop/checkout", {
+    method: "POST",
+    body: JSON.stringify({ approval_id: approvalId, cart_version: cartVersion, expected_total: expectedTotal }),
+  });
+}
+
+export function getShopOrders() {
+  return apiRequest<ApiShopOrder[]>("/v1/shop/orders");
 }

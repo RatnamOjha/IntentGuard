@@ -4,11 +4,24 @@ Citations are assertions, not verified evidence. The same boundary validates bot
 entry points so planner output cannot claim evidence without a reference.
 """
 
+import hashlib
+import json
 from decimal import Decimal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from .models import ClaimReason, EvidenceArtifact, EvidenceKind, RefundClaim
+
+
+def refund_execution_context_hash(order_reference: str | None) -> str:
+    """Bind a refund lease to the exact merchant order it was authorized for."""
+
+    context = json.dumps(
+        {"domain": "intentguard.refund.v1", "order_reference": order_reference},
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    return hashlib.sha256(context.encode("utf-8")).hexdigest()
 
 
 class EvidenceArtifactPayload(BaseModel):

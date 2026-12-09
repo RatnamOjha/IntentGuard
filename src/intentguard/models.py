@@ -326,6 +326,7 @@ class AuthorizationLease:
     audience: str = ""
     key_id: str = ""
     token: str = ""
+    context_hash: str = ""
 
     def is_expired(self, now: datetime) -> bool:
         return now >= self.expires_at

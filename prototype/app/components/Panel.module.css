@@ -23,3 +23,16 @@
   color: var(--ink-faint);
   max-width: 56ch;
 }
+.panel {
+  padding: 18px 0 8px;
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.head { margin-bottom: 12px; }
+.title { font-family: var(--display); font-size: 1.05rem; font-weight: 450; }
+.hint { font-size: 0.75rem; }
+.empty { border-radius: 2px; }
+.card { border-radius: 2px; }
