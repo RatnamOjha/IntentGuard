@@ -5,24 +5,28 @@
   </tr>
 </table>
 
-**Runtime governance for financial AI agents**
+**Policy-governed commerce for AI support agents**
 
-> Built a policy-enforcement gateway that constrains autonomous financial
-> agents with signed customer intent, dynamic budget reservations, human
-> approval, short-lived execution leases, and tamper-evident audit logs.
+IntentGuard lets an AI support agent gather an order and refund claim, then
+propose a remedy. Before anything can be executed, IntentGuard checks that
+proposal against the merchant's configured policy, the customer's
+authorization, the agent's limits, and available budget. Uncertain claims can
+go to human review. The decision and outcome are recorded in an auditable
+ledger.
 
-**The product slice in this prototype:** a support agent proposes a refund; the
-operator sees the customer claim and cited evidence; IntentGuard checks the
-proposal; and a separate connector records an allowed refund in a simulated
-rail. The demo rail moves no money.
+The customer demo covers browsing, simulated checkout, orders, and a
+multi-turn refund conversation. It uses demo commerce data and a simulated
+payment rail; it does not move real money. The customer-facing Render demo does
+not expose the local operator console.
 
 ![IntentGuard routes agent actions to allow, review, or deny outcomes](prototype/public/og.png)
 
 ## Two-minute overview
 
 ```text
-Complaint → agent proposal → policy decision → signed order-bound lease
-          → simulated refund connector → audit record
+Browse and simulated checkout → order lookup → refund details and evidence
+                              → policy decision → review or protected connector
+                              → simulated outcome and audit record
 ```
 
 An `ALLOW` authorizes one exact action. Only the protected connector can record
@@ -36,9 +40,12 @@ The complete claim-to-connector demonstration starts with
 [`./scripts/start-demo.sh`](docs/demo-script.md); see the [operator demo](docs/demo-script.md)
 for the short walkthrough and its limits.
 
-IntentGuard is a real-time control plane that evaluates every action proposed by
-an autonomous financial agent before that action reaches a payment, servicing,
-travel, or claims system.
+Today, IntentGuard demonstrates runtime controls for ecommerce refunds and
+credits. Its Python/FastAPI gateway and policy engine evaluate an agent's
+proposed action before the protected connector records it. The broader
+authorization components can support other financial actions, but the live
+demo is an ecommerce refund experience, not an integration with real merchant
+or payment systems.
 
 It combines registered agent identity, registered customer intent, versioned
 agent policy, dynamic spend limits, risk-based human approval, instant
