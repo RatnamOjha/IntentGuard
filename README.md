@@ -1,4 +1,9 @@
-# IntentGuard
+<table>
+  <tr>
+    <td><h1>IntentGuard</h1></td>
+    <td align="right"><a href="https://intentguard-demo.onrender.com"><strong>Live demo ↗</strong></a></td>
+  </tr>
+</table>
 
 **Runtime governance for financial AI agents**
 
