@@ -115,7 +115,10 @@ export function originAllowed(
   if (!origin || !expectedHost) return false;
   try {
     const parsed = new URL(origin);
-    return parsed.host === expectedHost && parsed.protocol === expectedProtocol;
+    const normalizedProtocol = expectedProtocol.endsWith(":")
+      ? expectedProtocol
+      : `${expectedProtocol}:`;
+    return parsed.host === expectedHost && parsed.protocol === normalizedProtocol;
   } catch {
     return false;
   }
