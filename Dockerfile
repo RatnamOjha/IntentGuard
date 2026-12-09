@@ -10,6 +10,7 @@ ARG SETUPTOOLS_VERSION=84.0.0
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    INTENTGUARD_POLICY_SOURCE=/opt/intentguard/policies/authorization.rego \
     PATH="/opt/intentguard/.venv/bin:${PATH}"
 
 RUN apt-get update \

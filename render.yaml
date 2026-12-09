@@ -14,6 +14,8 @@ services:
         value: "1"
       - key: INTENTGUARD_POLICY_ENGINE
         value: opa
+      - key: INTENTGUARD_POLICY_SOURCE
+        value: /opt/intentguard/policies/authorization.rego
       - key: INTENTGUARD_JWT_ISSUER
         value: https://intentguard-demo.onrender.com
       - key: INTENTGUARD_JWT_AUDIENCE

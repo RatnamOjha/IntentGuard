@@ -4,6 +4,7 @@ import sys
 import os
 import unittest
 import uuid
+import tempfile
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -20,6 +21,7 @@ from intentguard.policy import (
     PolicyEvaluationError,
     PolicyVersion,
     PostgresPolicyRepository,
+    default_policy_source,
     find_opa_executable,
     initial_policy,
 )
@@ -27,6 +29,21 @@ from tests.jwt_test_support import AUDIENCE, ISSUER, JWKS, bearer
 
 
 OPA = find_opa_executable()
+
+
+def test_default_policy_source_honors_explicit_path() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        policy_path = Path(directory) / "authorization.rego"
+        policy_path.write_text("package intentguard.test", encoding="utf-8")
+        previous = os.environ.get("INTENTGUARD_POLICY_SOURCE")
+        os.environ["INTENTGUARD_POLICY_SOURCE"] = str(policy_path)
+        try:
+            assert default_policy_source() == "package intentguard.test"
+        finally:
+            if previous is None:
+                os.environ.pop("INTENTGUARD_POLICY_SOURCE", None)
+            else:
+                os.environ["INTENTGUARD_POLICY_SOURCE"] = previous
 
 # CI installs OPA, so a skip there means the binary was installed and never
 # found -- which is how a broken lookup once let CI report green while every

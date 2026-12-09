@@ -257,7 +257,23 @@ class PolicyService:
 
 
 def default_policy_source() -> str:
-    return (Path(__file__).parents[2] / "policies" / "authorization.rego").read_text(encoding="utf-8")
+    configured_path = os.getenv("INTENTGUARD_POLICY_SOURCE")
+    candidates = (
+        [Path(configured_path)]
+        if configured_path
+        else [
+            Path(__file__).parents[2] / "policies" / "authorization.rego",
+            Path.cwd() / "policies" / "authorization.rego",
+        ]
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.read_text(encoding="utf-8")
+    searched = ", ".join(str(candidate) for candidate in candidates)
+    raise FileNotFoundError(
+        "The initial authorization policy was not found. Set "
+        f"INTENTGUARD_POLICY_SOURCE or provide it at one of: {searched}"
+    )
 
 
 def initial_policy(source: str | None = None) -> PolicyVersion:
