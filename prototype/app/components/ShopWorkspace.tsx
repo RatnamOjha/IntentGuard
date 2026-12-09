@@ -27,7 +27,6 @@ function money(value: string) {
 }
 
 export function ShopWorkspace({ tab, onRefund }: { tab: ShopperTab; onRefund?: (orderId: string) => void }) {
-  const [catalogue, setCatalogue] = useState<ApiProduct[]>([]);
   const [products, setProducts] = useState<ApiProduct[]>([]);
   const [cart, setCart] = useState<ApiShopCart | null>(null);
   const [query, setQuery] = useState("");
@@ -49,17 +48,12 @@ export function ShopWorkspace({ tab, onRefund }: { tab: ShopperTab; onRefund?: (
     conversationId.current = crypto.randomUUID();
     void Promise.all([getCatalogue(), getShopCart()])
       .then(([items, currentCart]) => {
-        setCatalogue(items);
         setProducts(items);
         setCart(currentCart);
       })
       .catch((cause) => setError(cause instanceof Error ? cause.message : "The catalogue could not load."))
       .finally(() => setLoading(false));
   }, []);
-
-  useEffect(() => {
-    if (cart && !spendingCeiling) setSpendingCeiling(cart.total);
-  }, [cart, spendingCeiling]);
 
   useEffect(() => {
     if (tab !== "orders") return;
@@ -119,7 +113,7 @@ export function ShopWorkspace({ tab, onRefund }: { tab: ShopperTab; onRefund?: (
       setApproval(await approveShopCart({
         cart_version: cart.version,
         expected_total: cart.total,
-        spending_ceiling: spendingCeiling,
+        spending_ceiling: spendingCeiling || cart.total,
         require_returnable: requireReturnable,
       }));
     } catch (cause) {
@@ -178,10 +172,10 @@ export function ShopWorkspace({ tab, onRefund }: { tab: ShopperTab; onRefund?: (
               <p><span>Shipping</span><span>{money(cart.shipping)}</span></p>
               <p className={styles.total}><span>Estimated total</span><span>{money(cart.total)}</span></p>
               <label className={styles.ceilingLabel} htmlFor="spending-ceiling">Your maximum checkout total</label>
-              <div className={styles.ceilingInput}><span>₹</span><input id="spending-ceiling" inputMode="decimal" min={cart.total} onChange={(event) => setSpendingCeiling(event.target.value)} type="number" value={spendingCeiling} /></div>
+              <div className={styles.ceilingInput}><span>₹</span><input id="spending-ceiling" inputMode="decimal" min={cart.total} onChange={(event) => setSpendingCeiling(event.target.value)} type="number" value={spendingCeiling || cart.total} /></div>
               <label className={styles.returnCheck}><input checked={requireReturnable} onChange={(event) => setRequireReturnable(event.target.checked)} type="checkbox" /> Only items with a return window</label>
               {!approval ? (
-                <button className={styles.primary} disabled={checkoutBusy || Number(spendingCeiling) < Number(cart.total)} onClick={() => void approveCart()} type="button">Approve this cart</button>
+                <button className={styles.primary} disabled={checkoutBusy || Number(spendingCeiling || cart.total) < Number(cart.total)} onClick={() => void approveCart()} type="button">Approve this cart</button>
               ) : (
                 <div className={styles.approvalBox}>
                   <strong>Approval recorded for this cart</strong>

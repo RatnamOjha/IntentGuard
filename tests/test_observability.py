@@ -117,14 +117,20 @@ class GovernanceMetricsTest(unittest.TestCase):
             },
         )
         self.assertEqual(200, message.status_code)
+        self.assertEqual("awaiting_information", message.json()["status"])
+        self.assertIsNone(message.json()["proposal"])
 
         metrics = self.client.get("/metrics").text
         self.assertIn(
-            'intentguard_authorization_requests_total{decision="allow"} 2.0',
+            'intentguard_authorization_requests_total{decision="allow"} 1.0',
             metrics,
         )
-        self.assertIn("intentguard_policy_evaluation_duration_seconds_count 2.0", metrics)
+        self.assertIn("intentguard_policy_evaluation_duration_seconds_count 1.0", metrics)
         self.assertIn(
+            "# HELP intentguard_llm_duration_seconds LLM proposal latency.",
+            metrics,
+        )
+        self.assertNotIn(
             'intentguard_llm_duration_seconds_count{model="scripted-v2",provider="deterministic",status="proposal"}',
             metrics,
         )

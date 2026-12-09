@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import os
 import sys
+import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import pytest
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
@@ -34,53 +34,59 @@ def authenticator():
     )
 
 
-def test_public_demo_consent_is_disabled_by_default():
-    with patch.dict(os.environ, {}, clear=True):
-        client = TestClient(
-            create_app(PolicyEngine(), authenticator=authenticator())
-        )
-        response = client.post(
-            "/v1/public-demo/refund-consent",
-            headers=customer_headers(),
-        )
-    assert response.status_code == 404
+class PublicDemoConsentTest(unittest.TestCase):
+    def test_consent_is_disabled_by_default(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            client = TestClient(
+                create_app(PolicyEngine(), authenticator=authenticator())
+            )
+            response = client.post(
+                "/v1/public-demo/refund-consent",
+                headers=customer_headers(),
+            )
+        self.assertEqual(404, response.status_code)
 
+    def test_consent_is_customer_scoped_and_bounded(self) -> None:
+        customer_id = "public-demo-session-2"
+        with patch.dict(os.environ, {"INTENTGUARD_PUBLIC_DEMO": "1"}, clear=True):
+            client = TestClient(
+                create_app(PolicyEngine(), authenticator=authenticator())
+            )
+            response = client.post(
+                "/v1/public-demo/refund-consent",
+                headers=customer_headers(customer_id),
+            )
+            intents = client.get(
+                "/v1/agent/intents",
+                params={"customer_id": customer_id, "agent_id": "agt_refund_01"},
+                headers=customer_headers(customer_id),
+            )
+            operator_data = client.get(
+                "/v1/agents", headers=customer_headers(customer_id)
+            )
 
-def test_public_demo_consent_is_customer_scoped_and_bounded():
-    customer_id = "public-demo-session-2"
-    with patch.dict(os.environ, {"INTENTGUARD_PUBLIC_DEMO": "1"}, clear=True):
-        client = TestClient(
-            create_app(PolicyEngine(), authenticator=authenticator())
-        )
-        response = client.post(
-            "/v1/public-demo/refund-consent",
-            headers=customer_headers(customer_id),
-        )
-        intents = client.get(
-            "/v1/agent/intents",
-            params={"customer_id": customer_id, "agent_id": "agt_refund_01"},
-            headers=customer_headers(customer_id),
-        )
-        operator_data = client.get("/v1/agents", headers=customer_headers(customer_id))
+        self.assertEqual(200, response.status_code)
+        self.assertEqual("consent_recorded", response.json()["status"])
+        self.assertEqual("500", response.json()["max_amount"])
+        self.assertEqual("refund_order", response.json()["action"])
+        scoped = [
+            item for item in intents.json()
+            if item["intent_id"] == response.json()["intent_id"]
+        ]
+        self.assertEqual(1, len(scoped))
+        self.assertEqual(customer_id, scoped[0]["customer_id"])
+        self.assertEqual(500, scoped[0]["max_amount"])
+        self.assertEqual(403, operator_data.status_code)
 
-    assert response.status_code == 200
-    assert response.json()["status"] == "consent_recorded"
-    assert response.json()["max_amount"] == "500"
-    assert response.json()["action"] == "refund_order"
-    scoped = [item for item in intents.json() if item["intent_id"] == response.json()["intent_id"]]
-    assert len(scoped) == 1
-    assert scoped[0]["customer_id"] == customer_id
-    assert scoped[0]["max_amount"] == 500
-    assert operator_data.status_code == 403
-
-
-def test_public_demo_seeds_only_when_explicitly_enabled():
-    with patch.dict(os.environ, {"INTENTGUARD_PUBLIC_DEMO": "1"}, clear=True):
-        engine = PolicyEngine()
-        client = TestClient(create_app(engine, authenticator=authenticator()))
-        response = client.post(
-            "/v1/public-demo/refund-consent",
-            headers=customer_headers("public-demo-session-3"),
+    def test_demo_agent_is_seeded_only_when_explicitly_enabled(self) -> None:
+        with patch.dict(os.environ, {"INTENTGUARD_PUBLIC_DEMO": "1"}, clear=True):
+            engine = PolicyEngine()
+            client = TestClient(create_app(engine, authenticator=authenticator()))
+            response = client.post(
+                "/v1/public-demo/refund-consent",
+                headers=customer_headers("public-demo-session-3"),
+            )
+        self.assertEqual(200, response.status_code)
+        self.assertTrue(
+            any(agent["agent_id"] == "agt_refund_01" for agent in engine.list_agent_states())
         )
-    assert response.status_code == 200
-    assert any(agent["agent_id"] == "agt_refund_01" for agent in engine.list_agent_states())
