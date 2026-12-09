@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION=1.20.2
-EXPECTED_SHA256=ed3127751a4c786eb407d26a952c92f45fdcc4b97e0af25cd5d721a414fab244
+VERSION=1.23.0
+EXPECTED_SHA256=e017efe78c61f66c2a242b8493ddad9a94dd704d839cb806a857d7cdfed41ee5
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TOOL_DIR="$PROJECT_DIR/.tools"
 TARGET="$TOOL_DIR/opa"

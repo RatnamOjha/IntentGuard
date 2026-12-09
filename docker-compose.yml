@@ -45,7 +45,7 @@ services:
     restart: unless-stopped
 
   opa:
-    image: openpolicyagent/opa:1.19.1-static
+    image: openpolicyagent/opa:1.23.0-static
     command: ["run", "--server", "--addr=0.0.0.0:8181", "--log-format=json", "/policies"]
     volumes:
       - ./policies:/policies:ro
