@@ -5,19 +5,22 @@
   </tr>
 </table>
 
-**Policy-governed commerce for AI support agents**
+**Runtime authorization for AI customer-support agents**
 
-IntentGuard lets an AI support agent gather an order and refund claim, then
-propose a remedy. Before anything can be executed, IntentGuard checks that
-proposal against the merchant's configured policy, the customer's
-authorization, the agent's limits, and available budget. Uncertain claims can
-go to human review. The decision and outcome are recorded in an auditable
-ledger.
+IntentGuard is a B2B control layer for organizations using AI agents to handle
+refunds and credits. The agent gathers the order and claim details and proposes
+a remedy; IntentGuard independently checks that proposal against policy,
+customer authorization, the agent's action limits, and available budget. It
+can allow or deny the action, or send an uncertain case for human review. An
+allowed action receives a short-lived, order-bound lease for the protected
+connector, and its decision and outcome are recorded in the audit ledger.
 
-The customer demo covers browsing, simulated checkout, orders, and a
-multi-turn refund conversation. It uses demo commerce data and a simulated
-payment rail; it does not move real money. The customer-facing Render demo does
-not expose the local operator console.
+**What works today:** a customer-facing demo walks through a simulated shop,
+checkout, orders, and a multi-turn refund conversation. The local build also
+includes an operator console for governance and review. The public Render demo
+does not expose that console. The demo uses shared demonstration policy/data
+and a simulated payment rail: it moves no real money and is not yet a
+multi-merchant production service or real merchant/payment integration.
 
 ![IntentGuard routes agent actions to allow, review, or deny outcomes](prototype/public/og.png)
 
@@ -40,12 +43,12 @@ The complete claim-to-connector demonstration starts with
 [`./scripts/start-demo.sh`](docs/demo-script.md); see the [operator demo](docs/demo-script.md)
 for the short walkthrough and its limits.
 
-Today, IntentGuard demonstrates runtime controls for ecommerce refunds and
+The current workflow demonstrates these controls for ecommerce refunds and
 credits. Its Python/FastAPI gateway and policy engine evaluate an agent's
-proposed action before the protected connector records it. The broader
-authorization components can support other financial actions, but the live
-demo is an ecommerce refund experience, not an integration with real merchant
-or payment systems.
+proposed action before the protected connector records it. The authorization
+components are designed to extend to other financial actions, but the live
+demo is an ecommerce refund experience rather than an integration with real
+merchant or payment systems.
 
 It combines registered agent identity, registered customer intent, versioned
 agent policy, dynamic spend limits, risk-based human approval, instant
