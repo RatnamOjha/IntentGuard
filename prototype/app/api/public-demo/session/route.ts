@@ -12,6 +12,35 @@ import {
 
 export const runtime = "nodejs";
 
+const CONSENT_RETRY_DELAYS_MS = [1_000, 3_000, 7_000] as const;
+const TRANSIENT_UPSTREAM_STATUSES = new Set([502, 503, 504]);
+
+async function recordRefundConsent(token: string): Promise<Response> {
+  for (let attempt = 0; ; attempt += 1) {
+    let response: Response;
+    try {
+      response = await fetch(renderApiUrl("/v1/public-demo/refund-consent"), {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+        cache: "no-store",
+      });
+    } catch (cause) {
+      const delay = CONSENT_RETRY_DELAYS_MS[attempt];
+      if (delay === undefined) throw cause;
+      await new Promise<void>((resolve) => setTimeout(resolve, delay));
+      continue;
+    }
+
+    const delay = CONSENT_RETRY_DELAYS_MS[attempt];
+    if (!TRANSIENT_UPSTREAM_STATUSES.has(response.status) || delay === undefined) {
+      return response;
+    }
+
+    await response.body?.cancel().catch(() => undefined);
+    await new Promise<void>((resolve) => setTimeout(resolve, delay));
+  }
+}
+
 function ipAddress(request: NextRequest) {
   return request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "unknown";
 }
@@ -55,11 +84,7 @@ export async function POST(request: NextRequest) {
   }
   let upstream: Response;
   try {
-    upstream = await fetch(renderApiUrl("/v1/public-demo/refund-consent"), {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
-      cache: "no-store",
-    });
+    upstream = await recordRefundConsent(token);
   } catch (cause) {
     console.error("public_demo_consent_request_failed", {
       error_type: cause instanceof Error ? cause.name : "unknown",
@@ -67,6 +92,15 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ detail: "The demo service is starting. Please retry shortly." }, { status: 503 });
   }
   if (!upstream.ok) {
+    console.error("public_demo_consent_upstream_failed", {
+      status: upstream.status,
+    });
+    if (TRANSIENT_UPSTREAM_STATUSES.has(upstream.status)) {
+      return NextResponse.json(
+        { detail: "The demo service is still starting. Please try again in a moment." },
+        { status: 503 },
+      );
+    }
     return NextResponse.json({ detail: "The demo could not record your bounded consent." }, { status: upstream.status });
   }
 
